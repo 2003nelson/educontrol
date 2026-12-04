@@ -1,9 +1,11 @@
 // src/app/dashboard/seguimiento/page.tsx
 'use client'
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { createPortal } from 'react-dom'
 import Header from '@/components/Header'
 import { createClient } from '@/lib/supabase/client'
+import { fetchAsistencias, type FilaAsistencia } from '@/lib/asistencias'
+import AsistenciasGuardadas from '@/components/dashboard/seguimiento/AsistenciasGuardadas'
 import SemanaSlidePanel, { type Semana } from '@/components/dashboard/seguimiento/SemanaSlidePanel'
 import CalificacionesPanel from '@/components/dashboard/seguimiento/CalificacionesPanel'
 
@@ -26,7 +28,14 @@ function getInicioSemana(fecha: Date): Date {
   return d
 }
 
-function formatISO(d: Date): string { return d.toISOString().split('T')[0] }
+// Fecha en HORA LOCAL (yyyy-mm-dd). toISOString() convertía a UTC y, después de las 6 pm en México,
+// "hoy" pasaba a ser mañana; el docente guarda con fecha local, así que aquí debe ser igual.
+function formatISO(d: Date): string {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const dia = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${dia}`
+}
 
 function formatFechaCorta(iso: string): string {
   const [y, m, dia] = iso.split('-')
@@ -39,6 +48,10 @@ function formatFechaHora(ts: string): string {
   const d = new Date(ts)
   return d.toLocaleDateString('es-MX', { day: '2-digit', month: 'short', year: 'numeric' }) +
     ' ' + d.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })
+}
+
+function horaCorta(d: Date): string {
+  return d.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })
 }
 
 function generarSemanas(fechasRegistradas: string[]): Semana[] {
@@ -66,6 +79,33 @@ function diasDeSemana(inicioISO: string): { iso: string; letra: string }[] {
   })
 }
 
+// Resumen + detalle diario + semanas, derivados de las filas crudas y de la lista de alumnos.
+// Al ser derivados (useMemo) no se desfasan si los alumnos llegan después que las asistencias.
+function procesarAsistencias(filas: FilaAsistencia[], alumnos: Alumno[]) {
+  const resumen: Record<string, ResumenAsistencia> = {}
+  const diaria: AsistenciaDiaria = {}
+  alumnos.forEach(a => {
+    resumen[a.id] = { estudiante_id: a.id, total: 0, presentes: 0, ausentes: 0, porcentaje: 0, ultima_fecha: null, ultima_updated_at: null, ultima_created_at: null }
+    diaria[a.id] = []
+  })
+  filas.forEach(r => {
+    const res = resumen[r.estudiante_id]
+    if (!res) return
+    res.total++
+    if (r.estado === 'presente') res.presentes++
+    if (r.estado === 'falta')    res.ausentes++
+    if (!res.ultima_fecha || r.fecha > res.ultima_fecha) {
+      res.ultima_fecha      = r.fecha
+      res.ultima_updated_at = r.updated_at
+      res.ultima_created_at = r.created_at
+    }
+    diaria[r.estudiante_id].push({ fecha: r.fecha, estado: r.estado, updated_at: r.updated_at, created_at: r.created_at })
+  })
+  Object.values(resumen).forEach(r => { r.porcentaje = r.total > 0 ? Math.round((r.presentes / r.total) * 100) : 0 })
+  const fechasUnicas = [...new Set(filas.map(r => r.fecha))].sort()
+  return { asistencias: Object.values(resumen), asistenciaDiaria: diaria, semanas: generarSemanas(fechasUnicas) }
+}
+
 function useViewTransition() {
   const [visible, setVisible] = useState(true)
   function transicionar(fn: () => void) { setVisible(false); setTimeout(() => { fn(); setVisible(true) }, 220) }
@@ -83,6 +123,81 @@ function VolverBtn({ onClick }: { onClick: () => void }) {
       </svg>
       Volver
     </button>
+  )
+}
+
+// ── Skeleton de carga de tabla ────────────────────────────────────────────────
+function SkeletonTabla({ filas = 8 }: { filas?: number }) {
+  const bloque = (w: number | string, h: number, r = 4): React.CSSProperties => ({
+    width: w, height: h, borderRadius: r, background: '#e5e7eb', animation: 'shimmerSeg 1.4s infinite',
+  })
+  return (
+    <div style={{ background:'white', borderRadius:'1rem', overflow:'hidden', border:'1px solid #f1f5f9' }}>
+      <style>{`@keyframes shimmerSeg{0%{opacity:1}50%{opacity:.45}100%{opacity:1}}`}</style>
+      <div style={{ display:'flex', alignItems:'center', gap:'1rem', padding:'0.875rem 1.25rem', borderBottom:'1px solid #f1f5f9' }}>
+        <div style={bloque(60, 10)}/>
+        <div style={bloque(90, 10)}/>
+      </div>
+      {Array.from({ length: filas }).map((_, i) => (
+        <div key={i} style={{ display:'flex', alignItems:'center', gap:'1rem', padding:'0.875rem 1.25rem', borderBottom:'1px solid #f8fafc' }}>
+          <div style={bloque(18, 12)}/>
+          <div style={bloque(30, 30, 15)}/>
+          <div style={{ ...bloque('100%', 12), maxWidth: 240 }}/>
+          <div style={{ flex: 1 }}/>
+          <div style={bloque(80, 12)}/>
+          <div style={bloque(60, 12)}/>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+// ── Botón actualizar (con límite 5/min) + hora de última carga ────────────────
+function BtnActualizar({ onRefrescar, refrescando, ultimaCarga }: {
+  onRefrescar: () => Promise<void>
+  refrescando: boolean
+  ultimaCarga: Date | null
+}) {
+  const [refreshCount, setRefreshCount] = useState(0)
+  const [cooldown, setCooldown]         = useState(false)
+  const [secondsLeft, setSecondsLeft]   = useState(0)
+
+  useEffect(() => {
+    const t = setInterval(() => setRefreshCount(0), 60_000)
+    return () => clearInterval(t)
+  }, [])
+
+  useEffect(() => {
+    if (!cooldown) return
+    const t = setTimeout(() => {
+      if (secondsLeft <= 1) { setCooldown(false); setRefreshCount(0); setSecondsLeft(0) }
+      else { setSecondsLeft(s => s - 1) }
+    }, 1000)
+    return () => clearTimeout(t)
+  }, [cooldown, secondsLeft])
+
+  async function handle() {
+    if (refrescando || cooldown) return
+    if (refreshCount >= 5) { setCooldown(true); setSecondsLeft(60); return }
+    setRefreshCount(c => c + 1)
+    await onRefrescar()
+  }
+
+  return (
+    <div style={{ display:'flex', alignItems:'center', gap:'0.625rem' }}>
+      <button onClick={handle} disabled={refrescando || cooldown}
+        title={cooldown ? `Límite alcanzado, espera ${secondsLeft}s` : `Actualizar (${5 - refreshCount} restantes)`}
+        style={{ display:'flex', alignItems:'center', gap:5, padding:'4px 10px', borderRadius:8, border:'1px solid #e2e8f0', background: cooldown?'#fef2f2':refrescando?'#f8fafc':'white', color: cooldown?'#dc2626':'#475569', fontSize:'0.7rem', fontWeight:600, cursor: (refrescando||cooldown)?'not-allowed':'pointer', transition:'all 0.15s', opacity: (refrescando||cooldown)?0.7:1 }}>
+        <svg width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24" strokeLinecap="round" strokeLinejoin="round"
+          style={{ animation: refrescando?'spin 0.7s linear infinite':'none' }}>
+          <path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
+        </svg>
+        {cooldown ? `${secondsLeft}s` : refrescando ? 'Actualizando…' : 'Actualizar'}
+      </button>
+      {ultimaCarga && (
+        <span style={{ fontSize:'0.65rem', color:'#94a3b8', fontWeight:500 }}>Actualizado {horaCorta(ultimaCarga)}</span>
+      )}
+    </div>
   )
 }
 
@@ -195,78 +310,33 @@ function CeldaFecha({ fecha, updatedAt, createdAt }: { fecha: string | null; upd
   )
 }
 
-function TablaAsistenciaSemanal({ alumnos, asistenciaDiaria: asistenciaDiariaInicial, semanaInicio, grupoId, asigId, docenteId }: {
+// La tabla ya NO guarda una copia propia de las asistencias: lee siempre lo que le pasa el padre,
+// así nunca queda desfasada respecto a la última carga.
+function TablaAsistenciaSemanal({ alumnos, asistenciaDiaria, semanaInicio, onRefrescar, refrescando, ultimaCarga }: {
   alumnos: Alumno[]
   asistenciaDiaria: AsistenciaDiaria
   semanaInicio: string
-  grupoId: string
-  asigId: string
-  docenteId: string
+  onRefrescar: () => Promise<void>
+  refrescando: boolean
+  ultimaCarga: Date | null
 }) {
-  const supabase = createClient()
   const dias = diasDeSemana(semanaInicio)
   const [tooltip, setTooltip] = useState<{ id: string; texto: string } | null>(null)
-  const [asistenciaDiaria, setAsistenciaDiaria] = useState(asistenciaDiariaInicial)
-  const [refreshCount, setRefreshCount] = useState(0)
-  const [refreshing, setRefreshing] = useState(false)
-  const [cooldown, setCooldown] = useState(false)
-  const [secondsLeft, setSecondsLeft] = useState(0)
-  const hoyISO = formatISO(new Date())
-  const diaDefault = dias.find(d => d.iso === hoyISO)?.iso ?? dias[4].iso
-  const [diaSelec, setDiaSelec] = useState(diaDefault)
-
-  useEffect(() => {
-    const t = setInterval(() => setRefreshCount(0), 60_000)
-    return () => clearInterval(t)
-  }, [])
-
-  async function handleRefresh() {
-    if (refreshing || cooldown) return
-    if (refreshCount >= 5) { setCooldown(true); setSecondsLeft(60); return }
-    setRefreshing(true)
-    setRefreshCount(c => c + 1)
-    const { data } = await supabase
-      .from('asistencias')
-      .select('estudiante_id, estado, fecha, updated_at, created_at')
-      .eq('grupo_id', grupoId)
-      .eq('asignatura_id', asigId)
-      .eq('docente_id', docenteId)
-    if (data) {
-      const diaria: AsistenciaDiaria = {}
-      alumnos.forEach(a => { diaria[a.id] = [] })
-      data.forEach(r => {
-        if (!diaria[r.estudiante_id]) diaria[r.estudiante_id] = []
-        diaria[r.estudiante_id].push({
-          fecha: r.fecha as string, estado: r.estado as string,
-          updated_at: r.updated_at as string | null, created_at: r.created_at as string | null,
-        })
-      })
-      setAsistenciaDiaria(diaria)
-    }
-    setRefreshing(false)
-  }
-
-  useEffect(() => {
-    if (!cooldown) return
-    const t = setTimeout(() => {
-      if (secondsLeft <= 1) { setCooldown(false); setRefreshCount(0); setSecondsLeft(0) }
-      else { setSecondsLeft(s => s - 1) }
-    }, 1000)
-    return () => clearTimeout(t)
-  }, [cooldown, secondsLeft])
+  const [diaSelec, setDiaSelec] = useState(() => {
+    const hoyISO = formatISO(new Date())
+    const hoy = dias.find(d => d.iso === hoyISO)?.iso
+    if (hoy) return hoy
+    // Semana pasada: último día de la semana que tenga algún registro; si no, viernes
+    const conDatos = [...dias].reverse().find(d =>
+      Object.values(asistenciaDiaria).some(rs => rs.some(r => r.fecha === d.iso))
+    )
+    return conDatos?.iso ?? dias[4].iso
+  })
 
   return (
     <div style={{ background:'white', borderRadius:'1rem', overflow:'hidden', border:'1px solid #f1f5f9', position:'relative' }} onClick={() => setTooltip(null)}>
       <div style={{ display:'flex', alignItems:'center', gap:'1rem', padding:'0.625rem 1.25rem', borderBottom:'1px solid #f1f5f9', justifyContent:'space-between', flexWrap:'wrap' }}>
-        <button onClick={handleRefresh} disabled={refreshing || cooldown}
-          title={cooldown ? `Límite alcanzado, espera ${secondsLeft}s` : `Actualizar (${5 - refreshCount} restantes)`}
-          style={{ display:'flex', alignItems:'center', gap:5, padding:'4px 10px', borderRadius:8, border:'1px solid #e2e8f0', background: cooldown?'#fef2f2':refreshing?'#f8fafc':'white', color: cooldown?'#dc2626':'#475569', fontSize:'0.7rem', fontWeight:600, cursor: (refreshing||cooldown)?'not-allowed':'pointer', transition:'all 0.15s', opacity: (refreshing||cooldown)?0.7:1 }}>
-          <svg width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24" strokeLinecap="round" strokeLinejoin="round"
-            style={{ animation: refreshing?'spin 0.7s linear infinite':'none' }}>
-            <path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
-          </svg>
-          {cooldown ? `${secondsLeft}s` : refreshing ? 'Actualizando…' : 'Actualizar'}
-        </button>
+        <BtnActualizar onRefrescar={onRefrescar} refrescando={refrescando} ultimaCarga={ultimaCarga}/>
         <div style={{ display:'flex', alignItems:'center', gap:'1rem', flexWrap:'wrap' }}>
           {[
             { icon:<svg width="11" height="11" fill="none" stroke="#16a34a" strokeWidth="2.5" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5" strokeLinecap="round" strokeLinejoin="round"/></svg>, bg:'#f0fdf4', border:'#bbf7d0', label:'Presente', color:'#64748b' },
@@ -396,7 +466,7 @@ function TablaAsistenciaSemanal({ alumnos, asistenciaDiaria: asistenciaDiariaIni
 function AlumnosVista({ grupo, alumnos, loadingAlumnos, volver }: {
   grupo: Grupo; alumnos: Alumno[]; loadingAlumnos: boolean; volver: () => void
 }) {
-  const supabase = createClient()
+  const supabase = useMemo(() => createClient(), [])
   const [busqueda, setBusqueda]   = useState('')
   const [searchExp, setSearchExp] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
@@ -405,65 +475,78 @@ function AlumnosVista({ grupo, alumnos, loadingAlumnos, volver }: {
   const [asigSelec, setAsigSelec]       = useState<AsignacionGrupo | null>(null)
   const [semanaSlide, setSemanaSlide]   = useState(false)
   const [semanaSelec, setSemanaSelec]   = useState<string | null>(null)
-  // ── NUEVO: estado panel calificaciones ──
   const [mostrarCal, setMostrarCal]     = useState(false)
+  const [vistaAsist, setVistaAsist]     = useState<'resumen' | 'dias'>('resumen')
 
-  const [asistencias, setAsistencias]           = useState<ResumenAsistencia[]>([])
-  const [asistenciaDiaria, setAsistenciaDiaria] = useState<AsistenciaDiaria>({})
-  const [semanas, setSemanas]                   = useState<Semana[]>([])
-  const [loadingAsist, setLoadingAsist]         = useState(false)
+  // Filas crudas de la BD. Todo lo demás (resumen, detalle diario, semanas) se DERIVA de aquí.
+  const [filas, setFilas]               = useState<FilaAsistencia[]>([])
+  const [loadingAsist, setLoadingAsist] = useState(false)
+  const [errorAsist, setErrorAsist]     = useState<string | null>(null)
+  const [refrescando, setRefrescando]   = useState(false)
+  const [ultimaCarga, setUltimaCarga]   = useState<Date | null>(null)
+  const peticionRef = useRef(0)   // descarta respuestas viejas si se cambia de asignatura rápido
+  const ultimaMsRef = useRef(0)   // evita doble carga cuando focus + visibilitychange disparan juntos
 
-  useEffect(() => {
-    const asigId    = asigSelec?.asignatura_id ?? null
-    const docenteId = asigSelec?.docente_id ?? null
+  const asigId    = asigSelec?.asignatura_id ?? null
+  const docenteId = asigSelec?.docente_id ?? null
 
-    async function cargarAsistencias() {
-      setLoadingAsist(true)
-      setAsistencias([]); setAsistenciaDiaria({}); setSemanas([]); setSemanaSelec(null)
-      if (!asigId || !docenteId) { setLoadingAsist(false); return }
-
-      const { data: asistData } = await supabase
-        .from('asistencias')
-        .select('estudiante_id, estado, fecha, updated_at, created_at')
-        .eq('grupo_id', grupo.id)
-        .eq('asignatura_id', asigId)
-        .eq('docente_id', docenteId)
-
-      if (asistData && asistData.length > 0) {
-        const resumen: Record<string, ResumenAsistencia> = {}
-        alumnos.forEach(a => {
-          resumen[a.id] = { estudiante_id: a.id, total: 0, presentes: 0, ausentes: 0, porcentaje: 0, ultima_fecha: null, ultima_updated_at: null, ultima_created_at: null }
-        })
-        asistData.forEach(r => {
-          if (!resumen[r.estudiante_id]) return
-          resumen[r.estudiante_id].total++
-          if (r.estado === 'presente') resumen[r.estudiante_id].presentes++
-          if (r.estado === 'falta')    resumen[r.estudiante_id].ausentes++
-          const fechaR   = r.fecha as string
-          const updR     = r.updated_at as string | null
-          const createdR = r.created_at as string | null
-          if (!resumen[r.estudiante_id].ultima_fecha || fechaR > resumen[r.estudiante_id].ultima_fecha!) {
-            resumen[r.estudiante_id].ultima_fecha      = fechaR
-            resumen[r.estudiante_id].ultima_updated_at = updR
-            resumen[r.estudiante_id].ultima_created_at = createdR
-          }
-        })
-        Object.values(resumen).forEach(r => { r.porcentaje = r.total > 0 ? Math.round((r.presentes / r.total) * 100) : 0 })
-        setAsistencias(Object.values(resumen))
-        const diaria: AsistenciaDiaria = {}
-        alumnos.forEach(a => { diaria[a.id] = [] })
-        asistData.forEach(r => {
-          if (!diaria[r.estudiante_id]) diaria[r.estudiante_id] = []
-          diaria[r.estudiante_id].push({ fecha: r.fecha as string, estado: r.estado as string, updated_at: r.updated_at as string | null, created_at: r.created_at as string | null })
-        })
-        setAsistenciaDiaria(diaria)
-        const fechasUnicas = [...new Set(asistData.map(r => r.fecha as string))].sort()
-        setSemanas(generarSemanas(fechasUnicas))
-      }
-      setLoadingAsist(false)
+  const cargar = useCallback(async (modo: 'inicial' | 'silencioso') => {
+    if (!asigId || !docenteId) return
+    const miPeticion = ++peticionRef.current
+    if (modo === 'inicial') setLoadingAsist(true)
+    else setRefrescando(true)
+    try {
+      const data = await fetchAsistencias(supabase, { grupoId: grupo.id, asignaturaId: asigId, docenteId })
+      if (miPeticion !== peticionRef.current) return
+      setFilas(data)
+      setErrorAsist(null)
+      setUltimaCarga(new Date())
+      ultimaMsRef.current = Date.now()
+    } catch (err) {
+      if (miPeticion !== peticionRef.current) return
+      console.error('Error al cargar asistencias:', err)
+      // En un refresco silencioso se conservan los datos que ya se veían
+      if (modo === 'inicial') setErrorAsist(err instanceof Error ? err.message : 'Error desconocido')
+    } finally {
+      if (miPeticion === peticionRef.current) { setLoadingAsist(false); setRefrescando(false) }
     }
-    cargarAsistencias()
-  }, [asigSelec, grupo.id, alumnos, supabase])
+  }, [asigId, docenteId, grupo.id, supabase])
+
+  // Carga al elegir/cambiar asignatura
+  useEffect(() => {
+    if (!asigId || !docenteId) {
+      peticionRef.current++
+      setFilas([]); setErrorAsist(null); setUltimaCarga(null)
+      setLoadingAsist(false); setRefrescando(false)
+      return
+    }
+    setFilas([])
+    void cargar('inicial')
+  }, [asigId, docenteId, cargar])
+
+  // Refresco automático: al volver a la pestaña y cada 60 s mientras esté visible.
+  // Así lo que el docente guarda aparece sin que el director tenga que recargar la página.
+  useEffect(() => {
+    if (!asigId || !docenteId) return
+    const refrescar = () => {
+      if (document.visibilityState !== 'visible') return
+      if (Date.now() - ultimaMsRef.current < 5000) return
+      void cargar('silencioso')
+    }
+    const intervalo = setInterval(refrescar, 60_000)
+    document.addEventListener('visibilitychange', refrescar)
+    window.addEventListener('focus', refrescar)
+    return () => {
+      clearInterval(intervalo)
+      document.removeEventListener('visibilitychange', refrescar)
+      window.removeEventListener('focus', refrescar)
+    }
+  }, [asigId, docenteId, cargar])
+
+  const { asistencias, asistenciaDiaria, semanas } = useMemo(
+    () => procesarAsistencias(filas, alumnos),
+    [filas, alumnos]
+  )
 
   const tieneAsig        = asigSelec !== null
   const asistMap         = Object.fromEntries(asistencias.map(a => [a.estudiante_id, a]))
@@ -515,7 +598,6 @@ function AlumnosVista({ grupo, alumnos, loadingAlumnos, volver }: {
                     if (disabled) return
                     if (btn.id === 'asignaturas') setPanelAbierto(panelAbierto === 'asignaturas' ? null : 'asignaturas')
                     else if (btn.id === 'asistencias') { setSemanaSlide(true); setPanelAbierto(null); setMostrarCal(false) }
-                    // ── NUEVO: abrir/cerrar panel calificaciones ──
                     else if (btn.id === 'calificaciones') { setMostrarCal(v => !v); setPanelAbierto(null); if (!mostrarCal) { setSemanaSelec(null) } }
                   }}
                   style={{ display:'flex', alignItems:'center', gap:'0.375rem', padding:'0.45rem 0.875rem', borderRadius:'0.75rem', fontSize:'0.8rem', fontWeight: estaAbierto||tieneValor ? 700 : 500, color: disabled ? '#cbd5e1' : (estaAbierto||tieneValor) ? '#1e3a5f' : '#64748b', background: disabled ? '#fafafa' : (estaAbierto||tieneValor) ? 'white' : '#f8fafc', border:`1px solid ${disabled ? '#f1f5f9' : tieneValor ? '#bfdbfe' : '#e2e8f0'}`, cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.5 : 1, boxShadow: estaAbierto ? '0 2px 8px rgba(0,0,0,0.08)' : 'none', transition:'all 0.2s', maxWidth: btn.id==='asignaturas'&&tieneValor ? 220 : 'none', overflow:'hidden' }}>
@@ -558,7 +640,7 @@ function AlumnosVista({ grupo, alumnos, loadingAlumnos, volver }: {
                 const sel = asigSelec?.asignatura_id === asig.asignatura_id && asigSelec?.docente_id === asig.docente_id
                 return (
                   <tr key={idx} style={{ borderBottom:'1px solid #f8fafc', background: sel ? '#eff6ff' : 'white', cursor:'pointer', transition:'background 0.15s' }}
-                    onClick={() => { setAsigSelec(sel ? null : asig); setPanelAbierto(null); setMostrarCal(false) }}
+                    onClick={() => { setAsigSelec(sel ? null : asig); setSemanaSelec(null); setPanelAbierto(null); setMostrarCal(false) }}
                     onMouseEnter={e => { if (!sel) e.currentTarget.style.background='#f8fafc' }}
                     onMouseLeave={e => { if (!sel) e.currentTarget.style.background='white' }}>
                     <td style={{ padding:'0.875rem 1.25rem' }}><span style={{ fontSize:'0.8125rem', fontWeight: sel?700:500, color: sel?'#1e3a5f':'#334155' }}>{asig.asignatura}</span></td>
@@ -596,7 +678,7 @@ function AlumnosVista({ grupo, alumnos, loadingAlumnos, volver }: {
         </div>
       )}
 
-      {/* ── NUEVO: Panel de Calificaciones ── */}
+      {/* ── Panel de Calificaciones ── */}
       {mostrarCal && asigSelec && (
         <div style={{ background:'white', borderRadius:'1rem', border:'1px solid #f1f5f9', padding:'1.25rem', animation:'cardIn 0.3s cubic-bezier(0.34,1.56,0.64,1)' }}>
           <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:'1rem' }}>
@@ -619,9 +701,7 @@ function AlumnosVista({ grupo, alumnos, loadingAlumnos, volver }: {
       )}
 
       {!mostrarCal && (loadingAlumnos || loadingAsist ? (
-        <div style={{ background:'white', borderRadius:'1rem', padding:'3rem', display:'flex', justifyContent:'center', border:'1px solid #f1f5f9' }}>
-          <div style={{ width:36, height:36, borderRadius:'50%', border:'4px solid #bfdbfe', borderTopColor:'#2563eb', animation:'spin 0.8s linear infinite' }}/>
-        </div>
+        <SkeletonTabla/>
       ) : !tieneAsig ? (
         <div style={{ background:'white', borderRadius:'1rem', border:'1px solid #f1f5f9', padding:'3.5rem 2rem', display:'flex', flexDirection:'column', alignItems:'center', gap:'0.75rem' }}>
           <div style={{ width:44, height:44, borderRadius:'0.875rem', background:'#f1f5f9', display:'flex', alignItems:'center', justifyContent:'center' }}>
@@ -632,81 +712,115 @@ function AlumnosVista({ grupo, alumnos, loadingAlumnos, volver }: {
           <p style={{ fontSize:'0.875rem', fontWeight:600, color:'#475569', margin:0 }}>Selecciona una asignatura para ver los datos</p>
           <p style={{ fontSize:'0.775rem', color:'#94a3b8', margin:0 }}>Usa el botón <strong>Asignatura</strong> en la parte superior</p>
         </div>
+      ) : errorAsist ? (
+        <div style={{ background:'#fef2f2', borderRadius:'1rem', border:'1px solid #fecaca', padding:'2.5rem 2rem', display:'flex', flexDirection:'column', alignItems:'center', gap:'0.625rem', textAlign:'center' }}>
+          <p style={{ fontSize:'0.875rem', fontWeight:700, color:'#dc2626', margin:0 }}>No se pudo cargar la asistencia</p>
+          <p style={{ fontSize:'0.75rem', color:'#b91c1c', margin:0, maxWidth:420 }}>{errorAsist}</p>
+          <button onClick={() => void cargar('inicial')}
+            style={{ marginTop:'0.375rem', padding:'0.45rem 1rem', borderRadius:'0.625rem', border:'1px solid #fca5a5', background:'white', color:'#dc2626', fontSize:'0.78rem', fontWeight:600, cursor:'pointer' }}>
+            Reintentar
+          </button>
+        </div>
       ) : !semanaSelec ? (
-        <div style={{ background:'white', borderRadius:'1rem', overflow:'hidden', border:'1px solid #f1f5f9' }}>
-          {filtrados.length === 0 ? (
-            <div style={{ padding:'3rem', textAlign:'center' }}>
-              <p style={{ fontSize:'0.875rem', color:'#94a3b8', margin:0 }}>No se encontraron alumnos</p>
-            </div>
+        <div style={{ display:'flex', flexDirection:'column', gap:'0.75rem' }}>
+          {/* Selector de vista: resumen general o asistencias guardadas por día */}
+          <div style={{ display:'flex', alignItems:'center', gap:'0.5rem', flexWrap:'wrap' }}>
+            <span style={{ fontSize:'0.72rem', fontWeight:600, color:'#94a3b8', marginRight:4 }}>Ver:</span>
+            {([['resumen', 'Resumen'], ['dias', 'Por día']] as const).map(([id, label]) => (
+              <button key={id} onClick={() => setVistaAsist(id)}
+                style={{ padding:'0.375rem 0.875rem', borderRadius:9999, fontSize:'0.78rem', fontWeight:600, border:'none', cursor:'pointer', transition:'all 0.15s', background: vistaAsist === id ? '#1e3a5f' : '#f1f5f9', color: vistaAsist === id ? 'white' : '#64748b', boxShadow: vistaAsist === id ? '0 2px 8px rgba(30,58,95,0.25)' : 'none' }}>
+                {label}
+              </button>
+            ))}
+          </div>
+          {vistaAsist === 'dias' ? (
+            <AsistenciasGuardadas
+              filas={filas}
+              alumnos={alumnos}
+              nombreAsignatura={asigSelec.asignatura}
+              acciones={<BtnActualizar onRefrescar={() => cargar('silencioso')} refrescando={refrescando} ultimaCarga={ultimaCarga}/>}
+            />
           ) : (
-            <>
-              <div style={{ maxHeight:'calc(8 * 56px + 44px)', overflowY:'auto' }}>
-                <table style={{ width:'100%', borderCollapse:'collapse' }}>
-                  <thead>
-                    <tr style={{ borderBottom:'1px solid #f1f5f9', position:'sticky', top:0, background:'white', zIndex:1 }}>
-                      {['#','Alumno','Matrícula','Asistencia','Faltas'].map(col => (
-                        <th key={col} style={{ textAlign:'left', padding:'0.75rem 1.25rem', fontSize:'0.65rem', fontWeight:700, color:'#94a3b8', textTransform:'uppercase', letterSpacing:'0.08em' }}>{col}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filtrados.map((alumno, i) => {
-                      const asist = asistMap[alumno.id]
-                      return (
-                        <tr key={alumno.id} style={{ borderBottom:'1px solid #f8fafc' }}
-                          onMouseEnter={e => (e.currentTarget.style.background='#f8fafc')}
-                          onMouseLeave={e => (e.currentTarget.style.background='white')}>
-                          <td style={{ padding:'0.875rem 1.25rem', fontSize:'0.75rem', color:'#94a3b8' }}>{i+1}</td>
-                          <td style={{ padding:'0.875rem 1.25rem' }}>
-                            <div style={{ display:'flex', alignItems:'center', gap:'0.75rem' }}>
-                              <div style={{ width:30, height:30, borderRadius:'50%', background:'linear-gradient(135deg,#1e3a5f,#2563eb)', display:'flex', alignItems:'center', justifyContent:'center', fontSize:'0.7rem', fontWeight:700, color:'white', flexShrink:0 }}>
-                                {alumno.nombre_completo.charAt(0).toUpperCase()}
-                              </div>
-                              <span style={{ fontSize:'0.8125rem', fontWeight:500, color:'#1e3a5f' }}>{alumno.nombre_completo}</span>
-                            </div>
-                          </td>
-                          <td style={{ padding:'0.875rem 1.25rem' }}><span style={{ fontSize:'0.75rem', color:'#64748b' }}>{alumno.matricula ?? '—'}</span></td>
-                          <td style={{ padding:'0.875rem 1.25rem' }}>
-                            {tieneAsistencias && asist && asist.total > 0 ? (
-                              <div style={{ display:'flex', alignItems:'center', gap:'0.5rem' }}>
-                                <div style={{ flex:1, height:4, borderRadius:9999, background:'#f1f5f9', maxWidth:60 }}>
-                                  <div style={{ height:'100%', borderRadius:9999, background: asist.porcentaje>=80?'#16a34a':'#dc2626', width: asist.porcentaje+'%' }}/>
-                                </div>
-                                <span style={{ fontSize:'0.8rem', fontWeight:700, color: asist.porcentaje>=80?'#16a34a':'#dc2626' }}>{asist.porcentaje}%</span>
-                              </div>
-                            ) : <span style={{ fontSize:'0.75rem', color:'#cbd5e1', fontStyle:'italic' }}>Sin datos</span>}
-                          </td>
-                          <td style={{ padding:'0.875rem 1.25rem' }}>
-                            {tieneAsistencias && asist && asist.total > 0
-                              ? <span style={{ fontSize:'0.875rem', fontWeight:700, color: asist.ausentes>5?'#dc2626':'#475569' }}>{asist.ausentes}</span>
-                              : <span style={{ fontSize:'0.75rem', color:'#cbd5e1' }}>—</span>}
-                          </td>
+            <div style={{ background:'white', borderRadius:'1rem', overflow:'hidden', border:'1px solid #f1f5f9' }}>
+              {filtrados.length === 0 ? (
+                <div style={{ padding:'3rem', textAlign:'center' }}>
+                  <p style={{ fontSize:'0.875rem', color:'#94a3b8', margin:0 }}>No se encontraron alumnos</p>
+                </div>
+              ) : (
+                <>
+                  <div style={{ maxHeight:'calc(8 * 56px + 44px)', overflowY:'auto' }}>
+                    <table style={{ width:'100%', borderCollapse:'collapse' }}>
+                      <thead>
+                        <tr style={{ borderBottom:'1px solid #f1f5f9', position:'sticky', top:0, background:'white', zIndex:1 }}>
+                          {['#','Alumno','Matrícula','Asistencia','Faltas'].map(col => (
+                            <th key={col} style={{ textAlign:'left', padding:'0.75rem 1.25rem', fontSize:'0.65rem', fontWeight:700, color:'#94a3b8', textTransform:'uppercase', letterSpacing:'0.08em' }}>{col}</th>
+                          ))}
                         </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              </div>
-              <div style={{ padding:'0.625rem 1.25rem', borderTop:'1px solid #f1f5f9', background:'#fafafa', display:'flex', alignItems:'center', justifyContent:'space-between' }}>
-                <p style={{ fontSize:'0.7rem', color:'#94a3b8', margin:0 }}>{filtrados.length} alumnos · {asigSelec.asignatura}</p>
-                {!tieneAsistencias
-                  ? <p style={{ fontSize:'0.7rem', color:'#94a3b8', margin:0, fontStyle:'italic' }}>Sin registros de asistencia aún</p>
-                  : <button onClick={() => setSemanaSlide(true)} style={{ fontSize:'0.72rem', fontWeight:600, color:'#2563eb', background:'#eff6ff', border:'1px solid #bfdbfe', borderRadius:'0.5rem', padding:'3px 10px', cursor:'pointer' }}>
-                      Ver por semana →
-                    </button>
-                }
-              </div>
-            </>
+                      </thead>
+                      <tbody>
+                        {filtrados.map((alumno, i) => {
+                          const asist = asistMap[alumno.id]
+                          return (
+                            <tr key={alumno.id} style={{ borderBottom:'1px solid #f8fafc' }}
+                              onMouseEnter={e => (e.currentTarget.style.background='#f8fafc')}
+                              onMouseLeave={e => (e.currentTarget.style.background='white')}>
+                              <td style={{ padding:'0.875rem 1.25rem', fontSize:'0.75rem', color:'#94a3b8' }}>{i+1}</td>
+                              <td style={{ padding:'0.875rem 1.25rem' }}>
+                                <div style={{ display:'flex', alignItems:'center', gap:'0.75rem' }}>
+                                  <div style={{ width:30, height:30, borderRadius:'50%', background:'linear-gradient(135deg,#1e3a5f,#2563eb)', display:'flex', alignItems:'center', justifyContent:'center', fontSize:'0.7rem', fontWeight:700, color:'white', flexShrink:0 }}>
+                                    {alumno.nombre_completo.charAt(0).toUpperCase()}
+                                  </div>
+                                  <span style={{ fontSize:'0.8125rem', fontWeight:500, color:'#1e3a5f' }}>{alumno.nombre_completo}</span>
+                                </div>
+                              </td>
+                              <td style={{ padding:'0.875rem 1.25rem' }}><span style={{ fontSize:'0.75rem', color:'#64748b' }}>{alumno.matricula ?? '—'}</span></td>
+                              <td style={{ padding:'0.875rem 1.25rem' }}>
+                                {tieneAsistencias && asist && asist.total > 0 ? (
+                                  <div style={{ display:'flex', alignItems:'center', gap:'0.5rem' }}>
+                                    <div style={{ flex:1, height:4, borderRadius:9999, background:'#f1f5f9', maxWidth:60 }}>
+                                      <div style={{ height:'100%', borderRadius:9999, background: asist.porcentaje>=80?'#16a34a':'#dc2626', width: asist.porcentaje+'%' }}/>
+                                    </div>
+                                    <span style={{ fontSize:'0.8rem', fontWeight:700, color: asist.porcentaje>=80?'#16a34a':'#dc2626' }}>{asist.porcentaje}%</span>
+                                  </div>
+                                ) : <span style={{ fontSize:'0.75rem', color:'#cbd5e1', fontStyle:'italic' }}>Sin datos</span>}
+                              </td>
+                              <td style={{ padding:'0.875rem 1.25rem' }}>
+                                {tieneAsistencias && asist && asist.total > 0
+                                  ? <span style={{ fontSize:'0.875rem', fontWeight:700, color: asist.ausentes>5?'#dc2626':'#475569' }}>{asist.ausentes}</span>
+                                  : <span style={{ fontSize:'0.75rem', color:'#cbd5e1' }}>—</span>}
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div style={{ padding:'0.625rem 1.25rem', borderTop:'1px solid #f1f5f9', background:'#fafafa', display:'flex', alignItems:'center', justifyContent:'space-between', gap:'0.75rem', flexWrap:'wrap' }}>
+                    <p style={{ fontSize:'0.7rem', color:'#94a3b8', margin:0 }}>{filtrados.length} alumnos · {asigSelec.asignatura}</p>
+                    <div style={{ display:'flex', alignItems:'center', gap:'0.75rem', flexWrap:'wrap' }}>
+                      <BtnActualizar onRefrescar={() => cargar('silencioso')} refrescando={refrescando} ultimaCarga={ultimaCarga}/>
+                      {!tieneAsistencias
+                        ? <p style={{ fontSize:'0.7rem', color:'#94a3b8', margin:0, fontStyle:'italic' }}>Sin registros de asistencia aún</p>
+                        : <button onClick={() => setSemanaSlide(true)} style={{ fontSize:'0.72rem', fontWeight:600, color:'#2563eb', background:'#eff6ff', border:'1px solid #bfdbfe', borderRadius:'0.5rem', padding:'3px 10px', cursor:'pointer' }}>
+                            Ver por semana →
+                          </button>
+                      }
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
           )}
         </div>
       ) : (
         <TablaAsistenciaSemanal
+          key={semanaSelec}
           alumnos={filtrados}
           asistenciaDiaria={asistenciaDiaria}
           semanaInicio={semanaSelec}
-          grupoId={grupo.id}
-          asigId={asigSelec.asignatura_id}
-          docenteId={asigSelec.docente_id}
+          onRefrescar={() => cargar('silencioso')}
+          refrescando={refrescando}
+          ultimaCarga={ultimaCarga}
         />
       ))}
 

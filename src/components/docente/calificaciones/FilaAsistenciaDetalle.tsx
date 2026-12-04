@@ -3,10 +3,12 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { createClient } from '@/lib/supabase/client'
 
+type EstadoNormalizado = 'presente' | 'ausente' | 'retardo' | 'justificado'
+
 interface AsistenciaRegistro {
   id: string
   fecha: string
-  estado: 'presente' | 'ausente' | 'retardo' | 'justificado'
+  estado: string
 }
 
 interface ItemFormateado {
@@ -26,10 +28,27 @@ interface ItemFormateado {
   border: string
 }
 
+function mapPeriodoToParcial(periodo: string): 'parcial_1' | 'parcial_2' | 'parcial_3' | 'final' {
+  const norm = String(periodo ?? '').trim().toLowerCase()
+  if (norm === '2' || norm === 'parcial_2' || norm === '2do') return 'parcial_2'
+  if (norm === '3' || norm === 'parcial_3' || norm === '3er') return 'parcial_3'
+  if (norm === 'final' || norm === '4') return 'final'
+  return 'parcial_1'
+}
+
+function normalizarEstado(estado: string): EstadoNormalizado {
+  const e = String(estado ?? '').trim().toLowerCase()
+  if (e === 'falta' || e === 'ausente' || e === 'a') return 'ausente'
+  if (e === 'retardo' || e === 'r') return 'retardo'
+  if (e === 'justificada' || e === 'justificado' || e === 'j') return 'justificado'
+  return 'presente'
+}
+
 export default function FilaAsistenciaDetalle({
   alumnoId,
   grupoId,
   asignaturaId,
+  periodo,
   colSpan,
   onCerrar,
 }: {
@@ -91,6 +110,8 @@ export default function FilaAsistenciaDetalle({
     }
 
     let cancel = false
+    const parcialActual = mapPeriodoToParcial(periodo)
+
     async function fetchAsistencias() {
       try {
         setLoading(true)
@@ -100,15 +121,18 @@ export default function FilaAsistenciaDetalle({
           .eq('estudiante_id', alumnoId)
           .eq('grupo_id', grupoId)
           .eq('asignatura_id', asignaturaId)
+          .eq('parcial', parcialActual)
           .order('fecha', { ascending: true })
 
         if (!cancel) {
           if (!error && data) {
             setAsistencias(data as AsistenciaRegistro[])
+          } else {
+            setAsistencias([])
           }
           setLoading(false)
         }
-      } catch (err) {
+      } catch {
         if (!cancel) setLoading(false)
       }
     }
@@ -117,18 +141,24 @@ export default function FilaAsistenciaDetalle({
     return () => {
       cancel = true
     }
-  }, [alumnoId, grupoId, asignaturaId, supabase])
+  }, [alumnoId, grupoId, asignaturaId, periodo, supabase])
 
   // Agrupación de datos por mes
   const { total, presentes, retardos, faltas, justificadas, mesesAgrupados } = useMemo(() => {
     const tot = asistencias.length
-    const pres = asistencias.filter((a) => a.estado === 'presente').length
-    const ret = asistencias.filter((a) => a.estado === 'retardo').length
-    const fal = asistencias.filter((a) => a.estado === 'ausente').length
-    const jus = asistencias.filter((a) => a.estado === 'justificado').length
+    let pres = 0
+    let ret = 0
+    let fal = 0
+    let jus = 0
 
     const list: ItemFormateado[] = asistencias.map((a) => {
-      const fechaObj = new Date(a.fecha + 'T00:00:00')
+      const est = normalizarEstado(a.estado)
+      if (est === 'presente') pres += 1
+      else if (est === 'retardo') ret += 1
+      else if (est === 'ausente') fal += 1
+      else if (est === 'justificado') jus += 1
+
+      const fechaObj = new Date(String(a.fecha).slice(0, 10) + 'T00:00:00')
       const diaSemana = fechaObj.toLocaleDateString('es-MX', { weekday: 'short' })
       const diaNum = fechaObj.toLocaleDateString('es-MX', { day: '2-digit' })
       const mesNombre = fechaObj.toLocaleDateString('es-MX', { month: 'long' })
@@ -152,19 +182,19 @@ export default function FilaAsistenciaDetalle({
       let tag = 'P'
       let label = 'Presente'
 
-      if (a.estado === 'retardo') {
+      if (est === 'retardo') {
         bg = '#f3e8ff'
         color = '#7c3aed'
         border = '#ddd6fe'
         tag = 'R'
         label = 'Retardo'
-      } else if (a.estado === 'ausente') {
+      } else if (est === 'ausente') {
         bg = '#fef2f2'
         color = '#b91c1c'
         border = '#fecaca'
         tag = 'F'
         label = 'Falta'
-      } else if (a.estado === 'justificado') {
+      } else if (est === 'justificado') {
         bg = '#eff6ff'
         color = '#1d4ed8'
         border = '#bfdbfe'
@@ -388,7 +418,7 @@ export default function FilaAsistenciaDetalle({
           </div>
         ) : mesesAgrupados.length === 0 ? (
           <p style={{ fontSize: '0.75rem', color: '#94a3b8', margin: 0, fontStyle: 'italic' }}>
-            No hay pases de lista registrados para esta asignatura.
+            No hay pases de lista registrados para este parcial en esta asignatura.
           </p>
         ) : (
           <div

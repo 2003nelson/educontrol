@@ -2,7 +2,8 @@
 'use client'
 import { useState, useEffect, useMemo } from 'react'
 import { createClient } from '@/lib/supabase/client'
-import type { AsignaturaItem } from './ConfirmarFechaView'
+import type { AsignaturaItem, ParcialKey } from './ConfirmarFechaView'
+import { OPCIONES_PARCIAL } from './ConfirmarFechaView'
 
 type Alumno     = { id: string; nombre_completo: string; matricula?: string }
 type Asistencia = Record<string, 'P' | 'A' | 'J' | 'R'>
@@ -23,18 +24,17 @@ function formatFechaHoy() {
   return new Date().toLocaleDateString('es-MX', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })
 }
 function formatFechaISO(fecha?: string) {
-  if (fecha) return fecha
+  if (fecha) return String(fecha).slice(0, 10)
   const hoy = new Date()
   return `${hoy.getFullYear()}-${String(hoy.getMonth() + 1).padStart(2, '0')}-${String(hoy.getDate()).padStart(2, '0')}`
 }
 function formatFechaLegible(iso: string) {
-  const [y, m, d] = iso.split('-')
-  return new Date(Number(y), Number(m) - 1, Number(d)).toLocaleDateString('es-MX', {
+  const [y, m, d] = String(iso).slice(0, 10).split('-')
+  return new Date(Number(y), Number(m) - 1, Number(d), 12, 0, 0).toLocaleDateString('es-MX', {
     weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
   })
 }
 
-// ── Skeleton row ─────────────────────────────────────────────────────────────
 function SkeletonRow({ idx }: { idx: number }) {
   return (
     <tr style={{ background: idx % 2 === 0 ? 'white' : '#fafbfc' }}>
@@ -63,13 +63,14 @@ function SkeletonRow({ idx }: { idx: number }) {
 }
 
 export default function AsistenciaView({
-  asignatura, grupoId, onBack, onGuardado, fechaEditar,
+  asignatura, grupoId, onBack, onGuardado, fechaEditar, parcial = 'parcial_1',
 }: {
   asignatura: AsignaturaItem
   grupoId: string
   onBack: () => void
   onGuardado: (fechaGuardada?: string) => void
   fechaEditar?: string
+  parcial?: ParcialKey
 }) {
   const supabase = createClient()
   const [alumnos, setAlumnos]         = useState<Alumno[]>([])
@@ -87,7 +88,8 @@ export default function AsistenciaView({
   const esEdicion      = !!fechaEditar
   const [masOpciones, setMasOpciones] = useState(false)
 
-  // Filtro dinámico de alumnos por nombre o matrícula
+  const tituloParcial = OPCIONES_PARCIAL.find(p => p.key === parcial)?.titulo ?? '1er Parcial'
+
   const alumnosFiltrados = useMemo(() => {
     if (!busqueda.trim()) return alumnos
     const query = busqueda.toLowerCase().trim()
@@ -110,6 +112,7 @@ export default function AsistenciaView({
           .eq('grupo_id', grupoId)
           .eq('asignatura_id', asignatura.id)
           .eq('fecha', fechaObjetivo)
+          .eq('parcial', parcial)
         const init: Asistencia = {}
         data.forEach((a: Alumno) => { init[a.id] = 'P' })
         const estadoInverso: Record<string, Estado> = {
@@ -117,7 +120,8 @@ export default function AsistenciaView({
         }
         if (prevData && prevData.length > 0) {
           prevData.forEach((r: { estudiante_id: string; estado: string }) => {
-            init[r.estudiante_id] = estadoInverso[r.estado] ?? 'P'
+            const norm = String(r.estado ?? '').toLowerCase()
+            init[r.estudiante_id] = estadoInverso[norm] ?? 'P'
           })
 
           const primerEstado = init[data[0]?.id]
@@ -137,7 +141,7 @@ export default function AsistenciaView({
       setLoading(false)
     }
     cargar()
-  }, [grupoId, asignatura.id, fechaObjetivo, supabase])
+  }, [grupoId, asignatura.id, fechaObjetivo, parcial, supabase])
 
   function marcarTodos(estado: Estado) {
     const nuevo: Asistencia = {}
@@ -171,6 +175,7 @@ export default function AsistenciaView({
 
     let csvContent = '\uFEFF'
     csvContent += `Asignatura:,${asignatura.nombre}\n`
+    csvContent += `Parcial:,${tituloParcial}\n`
     csvContent += `Fecha:,${fechaObjetivo}\n`
     csvContent += `Total de Alumnos:,${alumnos.length}\n\n`
     csvContent += `Matrícula,Nombre Completo,Estado de Asistencia\n`
@@ -187,7 +192,7 @@ export default function AsistenciaView({
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.setAttribute('href', url)
-    link.setAttribute('download', `Asistencia_${asignatura.nombre.replace(/[^a-zA-Z0-9]/g, '_')}_${fechaObjetivo}.csv`)
+    link.setAttribute('download', `Asistencia_${asignatura.nombre.replace(/[^a-zA-Z0-9]/g, '_')}_${parcial}_${fechaObjetivo}.csv`)
     document.body.appendChild(link)
     link.click()
     document.body.removeChild(link)
@@ -209,6 +214,7 @@ export default function AsistenciaView({
         grupo_id:      grupoId,
         asignatura_id: asignatura.id,
         fecha:         fechaObjetivo,
+        parcial,
         estado:        estadoMap[asistencia[a.id] ?? 'P'],
         plantel_id:    ud.plantel_id,
         docente_id:    ud.id,
@@ -216,7 +222,10 @@ export default function AsistenciaView({
       }))
       const { error: upsertError } = await supabase
         .from('asistencias')
-        .upsert(registros, { onConflict: 'estudiante_id,asignatura_id,fecha,docente_id', ignoreDuplicates: false })
+        .upsert(registros, {
+          onConflict: 'estudiante_id,asignatura_id,fecha,docente_id,parcial',
+          ignoreDuplicates: false,
+        })
       if (upsertError) throw upsertError
       setGuardado(true)
       window.history.replaceState({ vista: 'confirmar' }, '')
@@ -263,7 +272,6 @@ export default function AsistenciaView({
           border-spacing: 0;
         }
 
-        /* Estilos móviles para mostrar nombre completo con matrícula debajo */
         .matricula-subtext { display: block; }
         .mobile-col-matricula { display: none; }
 
@@ -287,7 +295,12 @@ export default function AsistenciaView({
           </svg>
         </button>
         <div>
-          <h1 style={{ fontSize: '1rem', fontWeight: 700, color: '#1e3a5f', margin: 0, fontFamily: 'Outfit, sans-serif' }}>{asignatura.nombre}</h1>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <h1 style={{ fontSize: '1rem', fontWeight: 700, color: '#1e3a5f', margin: 0, fontFamily: 'Outfit, sans-serif' }}>{asignatura.nombre}</h1>
+            <span style={{ fontSize: '0.65rem', fontWeight: 700, color: '#334155', background: '#e2e8f0', borderRadius: 9999, padding: '1px 8px' }}>
+              {tituloParcial}
+            </span>
+          </div>
           <p style={{ fontSize: '0.72rem', color: '#94a3b8', margin: 0 }}>
             {esEdicion
               ? <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -354,14 +367,6 @@ export default function AsistenciaView({
                     transition: 'all 0.2s ease',
                     boxShadow: estadoMarcarTodos === opcionPrincipal ? 'none' : '0 1px 2px rgba(0,0,0,0.03)'
                   }}
-                  onMouseEnter={e => {
-                    if (estadoMarcarTodos !== opcionPrincipal) e.currentTarget.style.background = '#f8fafc'
-                    else e.currentTarget.style.opacity = '0.9'
-                  }}
-                  onMouseLeave={e => {
-                    if (estadoMarcarTodos !== opcionPrincipal) e.currentTarget.style.background = '#ffffff'
-                    else e.currentTarget.style.opacity = '1'
-                  }}
                 >
                   <svg width="15" height="15" fill="none" stroke={estadoMarcarTodos === opcionPrincipal ? ESTADO_COLOR[opcionPrincipal] : '#64748b'} strokeWidth="2.5" viewBox="0 0 24 24" strokeLinecap="round">
                     <path d="M20 6L9 17l-5-5"/>
@@ -392,9 +397,7 @@ export default function AsistenciaView({
                       }
                       return (
                         <button key={e} onClick={() => { marcarTodos(e); setMasOpciones(false) }}
-                          style={{ width: '100%', padding: '0.625rem 0.875rem', borderRadius: 12, background: cfg.bgActivo, color: ESTADO_COLOR[e], border: `1.5px solid ${ESTADO_BORDER_ACTIVO[e]}`, fontWeight: 600, fontSize: '0.8rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.5rem', transition: 'opacity 0.12s' }}
-                          onMouseEnter={ev => (ev.currentTarget.style.opacity = '0.85')}
-                          onMouseLeave={ev => (ev.currentTarget.style.opacity = '1')}>
+                          style={{ width: '100%', padding: '0.625rem 0.875rem', borderRadius: 12, background: cfg.bgActivo, color: ESTADO_COLOR[e], border: `1.5px solid ${ESTADO_BORDER_ACTIVO[e]}`, fontWeight: 600, fontSize: '0.8rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.5rem', transition: 'opacity 0.12s' }}>
                           <span style={{ width: 26, height: 26, borderRadius: 8, background: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, fontSize: '0.82rem', flexShrink: 0, border: `1.5px solid ${ESTADO_BORDER_ACTIVO[e]}` }}>{e}</span>
                           {labels[e]}
                         </button>
@@ -421,10 +424,7 @@ export default function AsistenciaView({
         <div className="asist-main">
           <div style={{ background: 'white', borderRadius: 14, border: '1px solid #e2e8f0', boxShadow: '0 2px 8px rgba(0,0,0,0.04)', overflow: 'hidden' }}>
 
-            {/* Info bar: Búsqueda a la izquierda y Botón Excel a la derecha */}
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', padding: '0.625rem 0.875rem', borderBottom: '1px solid #e2e8f0', background: '#fafbfc' }}>
-              
-              {/* Esquina superior izquierda: Input de Búsqueda */}
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', background: 'white', border: '1px solid #cbd5e1', borderRadius: 8, padding: '0.35rem 0.65rem', flex: '1', maxWidth: '260px' }}>
                 <svg width="14" height="14" fill="none" stroke="#64748b" strokeWidth="2.2" viewBox="0 0 24 24" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
                   <circle cx="11" cy="11" r="8"/>
@@ -447,7 +447,6 @@ export default function AsistenciaView({
                 )}
               </div>
 
-              {/* Esquina superior derecha: Total alumnos y Descargar Excel */}
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexShrink: 0 }}>
                 <span style={{ fontSize: '0.72rem', color: '#64748b', fontWeight: 600 }}>
                   {loading ? '—' : `${alumnosFiltrados.length} ${alumnosFiltrados.length === 1 ? 'alumno' : 'alumnos'}`}
@@ -468,12 +467,6 @@ export default function AsistenciaView({
                     fontSize: '0.75rem',
                     cursor: 'pointer',
                     transition: 'all 0.15s'
-                  }}
-                  onMouseEnter={e => {
-                    if (!descargado) e.currentTarget.style.background = '#e2e8f0'
-                  }}
-                  onMouseLeave={e => {
-                    if (!descargado) e.currentTarget.style.background = '#f1f5f9'
                   }}
                 >
                   {descargado ? (
@@ -523,17 +516,13 @@ export default function AsistenciaView({
                         const par = idx % 2 === 1
                         return (
                           <tr key={alumno.id}
-                            style={{ background: par ? '#fafbfc' : 'white' }}
-                            onMouseEnter={e => { for (const c of e.currentTarget.children) (c as HTMLElement).style.background = '#f0f7ff' }}
-                            onMouseLeave={e => { for (const c of e.currentTarget.children) (c as HTMLElement).style.background = par ? '#fafbfc' : 'white' }}>
+                            style={{ background: par ? '#fafbfc' : 'white' }}>
 
-                            {/* # (Número de lista con ancho mínimo) */}
-                            <td style={{ padding: '0.875rem 0.375rem', fontSize: '0.75rem', fontWeight: 700, color: '#94a3b8', textAlign: 'center', borderBottom: '1px solid #eef1f6', transition: 'background 0.1s' }}>
+                            <td style={{ padding: '0.875rem 0.375rem', fontSize: '0.75rem', fontWeight: 700, color: '#94a3b8', textAlign: 'center', borderBottom: '1px solid #eef1f6' }}>
                               {idx + 1}
                             </td>
 
-                            {/* Nombre Alumno + Matrícula debajo en móvil */}
-                            <td style={{ padding: '0.875rem 0.75rem', borderBottom: '1px solid #eef1f6', transition: 'background 0.1s' }}>
+                            <td style={{ padding: '0.875rem 0.75rem', borderBottom: '1px solid #eef1f6' }}>
                               <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem' }}>
                                 <div style={{ width: 32, height: 32, borderRadius: 8, flexShrink: 0, background: '#3b4a6b', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'white', fontWeight: 700, fontSize: '0.75rem' }}>
                                   {alumno.nombre_completo.charAt(0).toUpperCase()}
@@ -549,18 +538,16 @@ export default function AsistenciaView({
                               </div>
                             </td>
 
-                            {/* Matrícula (solo en pantallas de escritorio/tablet) */}
-                            <td className="mobile-col-matricula" style={{ padding: '0.875rem 0.75rem', textAlign: 'center', borderBottom: '1px solid #eef1f6', transition: 'background 0.1s' }}>
+                            <td className="mobile-col-matricula" style={{ padding: '0.875rem 0.75rem', textAlign: 'center', borderBottom: '1px solid #eef1f6' }}>
                               <span style={{ fontSize: '0.78rem', fontWeight: 600, color: '#64748b', fontFamily: 'monospace, sans-serif', letterSpacing: '0.02em', whiteSpace: 'nowrap' }}>
                                 {alumno.matricula ?? '—'}
                               </span>
                             </td>
 
-                            {/* Botones P / A / J / R deslizables hacia la derecha */}
                             {ESTADOS.map(e => {
                               const activo = estadoActual === e
                               return (
-                                <td key={e} style={{ padding: '0.875rem 0.375rem', textAlign: 'center', borderLeft: '1px solid #eef1f6', borderBottom: '1px solid #eef1f6', transition: 'background 0.1s' }}>
+                                <td key={e} style={{ padding: '0.875rem 0.375rem', textAlign: 'center', borderLeft: '1px solid #eef1f6', borderBottom: '1px solid #eef1f6' }}>
                                   <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', width: '100%' }}>
                                     <button
                                       onClick={() => marcar(alumno.id, e)}
@@ -587,17 +574,16 @@ export default function AsistenciaView({
                 </tbody>
               </table>
             </div>
-          </div>
 
-          {/* Botón Guardar para vista Móvil */}
-          {alumnos.length > 0 && (
-            <div className="guardar-mobile">
-              <button onClick={guardar} disabled={guardando}
-                style={{ width: '100%', padding: '0.875rem', borderRadius: 12, background: guardado ? '#dcfce7' : 'linear-gradient(135deg,#1e6fcc,#155ca0)', color: guardado ? '#16a34a' : 'white', border: guardado ? '1.5px solid #86efac' : 'none', fontWeight: 700, fontSize: '0.875rem', cursor: guardando ? 'not-allowed' : 'pointer', transition: 'all 0.3s', opacity: guardando ? 0.7 : 1, boxShadow: '0 4px 12px rgba(30,111,204,0.15)' }}>
-                {guardando ? 'Guardando...' : guardado ? '✓ Guardada' : esEdicion ? 'Guardar cambios' : 'Guardar asistencia'}
-              </button>
-            </div>
-          )}
+            {alumnos.length > 0 && (
+              <div className="guardar-mobile" style={{ padding: '0 0.75rem 0.875rem' }}>
+                <button onClick={guardar} disabled={guardando}
+                  style={{ width: '100%', padding: '0.875rem', borderRadius: 12, background: guardado ? '#dcfce7' : 'linear-gradient(135deg,#1e6fcc,#155ca0)', color: guardado ? '#16a34a' : 'white', border: guardado ? '1.5px solid #86efac' : 'none', fontWeight: 700, fontSize: '0.875rem', cursor: guardando ? 'not-allowed' : 'pointer', transition: 'all 0.3s', opacity: guardando ? 0.7 : 1 }}>
+                  {guardando ? 'Guardando...' : guardado ? '✓ Guardada' : esEdicion ? 'Guardar cambios' : 'Guardar asistencia'}
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

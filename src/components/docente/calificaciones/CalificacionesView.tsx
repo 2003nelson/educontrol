@@ -7,6 +7,20 @@ import TablaCalificaciones from './TablaCalificaciones'
 import ObservacionesCard from './ObservacionesCard'
 import type { Trabajo, Alumno, ContextoCalificacion } from './types'
 
+type ParcialBD = 'parcial_1' | 'parcial_2' | 'parcial_3' | 'final'
+
+function mapPeriodoToParcial(periodo: string): ParcialBD {
+  const norm = String(periodo ?? '').trim().toLowerCase()
+  if (norm === '2' || norm === 'parcial_2' || norm === '2do') return 'parcial_2'
+  if (norm === '3' || norm === 'parcial_3' || norm === '3er') return 'parcial_3'
+  if (norm === 'final' || norm === '4') return 'final'
+  return 'parcial_1'
+}
+
+function esRubroAsistencia(t: { nombre?: string; es_asistencia?: boolean }): boolean {
+  return Boolean(t.es_asistencia) || t.nombre?.trim().toLowerCase() === 'asistencia'
+}
+
 function colorNota(v: number | null) { return v === null ? '#94a3b8' : v >= 60 ? '#16a34a' : '#dc2626' }
 function bgNota(v: number | null)    { return v === null ? '#f8fafc' : v >= 60 ? '#f0fdf4' : '#fef2f2' }
 
@@ -26,7 +40,6 @@ function calcNota(trabajos: Trabajo[], alumnoId: string, notas: Map<string, numb
 function SkeletonCardsHeader() {
   return (
     <div className="cal-cards-grid" style={{ marginBottom: '1.125rem' }}>
-      {/* Skeleton Card Izquierda (Métricas) */}
       <div style={{ background: 'white', borderRadius: 14, border: '1px solid #e8eaf0', padding: '1rem 1.25rem', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', minHeight: 110 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
@@ -50,7 +63,6 @@ function SkeletonCardsHeader() {
         </div>
       </div>
 
-      {/* Skeleton Card Derecha (Observaciones Card) */}
       <div style={{ background: 'white', borderRadius: 14, border: '1px solid #e8eaf0', padding: '1rem 1.25rem', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', minHeight: 110 }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ width: '40%', height: 12, borderRadius: 4, background: '#e5e7eb', animation: 'shimmer 1.4s infinite' }} />
@@ -70,17 +82,16 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
   onAbrirRubros: () => void
 }) {
   const supabase = createClient()
-  const [trabajos, setTrabajos]   = useState<Trabajo[]>([])
-  const [alumnos, setAlumnos]     = useState<Alumno[]>([])
-  const [notas, setNotas]         = useState<Map<string, number | null>>(new Map())
-  const [observacionesAlumnos, setObservacionesAlumnos] = useState<Map<string, string>>(new Map())
-  const [loading, setLoading]     = useState(true)
+  const [trabajos, setTrabajos] = useState<Trabajo[]>([])
+  const [alumnos, setAlumnos] = useState<Alumno[]>([])
+  const [notas, setNotas] = useState(() => new Map())
+  const [observacionesAlumnos, setObservacionesAlumnos] = useState(() => new Map())
+  const [loading, setLoading] = useState<boolean>(true)
   const [docenteId, setDocenteId] = useState<string | null>(null)
   const [plantelId, setPlantelId] = useState<string | null>(null)
-  const [informeDescargado, setInformeDescargado] = useState(false)
+  const [informeDescargado, setInformeDescargado] = useState<boolean>(false)
 
-  // Estado para desplegar la lista de alumnos con observaciones
-  const [mostrarObsAlumnos, setMostrarObsAlumnos] = useState(false)
+  const [mostrarObsAlumnos, setMostrarObsAlumnos] = useState<boolean>(false)
   const [alumnosConObsCalculados, setAlumnosConObsCalculados] = useState<{ id: string; nombreCompleto: string; observacion: string }[] | null>(null)
 
   useEffect(() => {
@@ -118,7 +129,6 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
     type TrabajoRaw = { id: string; nombre: string; peso: number; orden: number; es_asistencia?: boolean }
 
     try {
-      // 1. Cargar rubros y alumnos en paralelo
       const [rubrosRes, alumnosRes] = await Promise.all([
         supabase
           .from('calificacion_rubros')
@@ -134,10 +144,9 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
       const ts = (rubrosRes.data ?? []) as TrabajoRaw[]
       const alumnosList = (alumnosRes.data ?? []) as Alumno[]
       const tIds = ts.map(t => t.id)
-      const pesoMap = new Map(ts.map(t => [t.id, t.peso]))
+      const pesoMap = new Map<string, number>(ts.map(t => [t.id, t.peso]))
       const notasMapa = new Map<string, number | null>()
 
-      // 2. Cargar notas y observaciones en paralelo
       const [detallesRes, obsRes] = await Promise.all([
         tIds.length > 0
           ? supabase
@@ -169,30 +178,41 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
         }
       }
 
-      // 3. Cálculo automático de asistencia
+      // 3. Cálculo automático de asistencia por asignatura y parcial
       const ESTADO_PRESENTE = 'presente'
-      const rubroAsistencia = ts.find(t => t.es_asistencia || t.nombre?.toLowerCase() === 'asistencia')
+      const parcialActual = mapPeriodoToParcial(ctx.periodo)
+      const rubroAsistencia = ts.find(t => esRubroAsistencia(t))
+
       if (rubroAsistencia && alumnosList.length > 0) {
         const { data: asistData } = await supabase
           .from('asistencias')
           .select('estudiante_id, fecha, estado')
           .eq('docente_id', docenteId)
           .eq('grupo_id', ctx.grupo_id)
+          .eq('asignatura_id', ctx.asignatura_id)
+          .eq('parcial', parcialActual)
 
-        if (asistData && asistData.length > 0) {
-          const diasUnicos = new Set(asistData.map(a => a.fecha as string)).size
-          if (diasUnicos > 0) {
-            const presenciasPorAlumno = new Map<string, number>()
-            for (const a of asistData) {
-              if ((a.estado as string)?.toLowerCase() === ESTADO_PRESENTE) {
-                presenciasPorAlumno.set(a.estudiante_id, (presenciasPorAlumno.get(a.estudiante_id) ?? 0) + 1)
-              }
+        const fechasValidas = (asistData ?? [])
+          .map(a => String(a.fecha ?? '').slice(0, 10))
+          .filter(Boolean)
+        const diasUnicos = new Set(fechasValidas).size
+
+        if (diasUnicos === 0) {
+          for (const al of alumnosList) {
+            notasMapa.set(`${rubroAsistencia.id}:${al.id}`, 0)
+          }
+        } else {
+          const presenciasPorAlumno = new Map<string, number>()
+          for (const a of asistData ?? []) {
+            const est = String(a.estado ?? '').trim().toLowerCase()
+            if (est === ESTADO_PRESENTE || est === 'p') {
+              presenciasPorAlumno.set(a.estudiante_id, (presenciasPorAlumno.get(a.estudiante_id) ?? 0) + 1)
             }
-            for (const al of alumnosList) {
-              const presencias = presenciasPorAlumno.get(al.id) ?? 0
-              const califAsist = Math.round((presencias / diasUnicos) * 100)
-              notasMapa.set(`${rubroAsistencia.id}:${al.id}`, califAsist)
-            }
+          }
+          for (const al of alumnosList) {
+            const presencias = presenciasPorAlumno.get(al.id) ?? 0
+            const califAsist = Math.min(100, Math.round((presencias / diasUnicos) * 100))
+            notasMapa.set(`${rubroAsistencia.id}:${al.id}`, califAsist)
           }
         }
       }
@@ -217,16 +237,19 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
   }, [fetchDatos])
 
   useEffect(() => {
-    if (!docenteId) return
+    if (!docenteId || !plantelId) return
     void recargarYRefrescar()
-  }, [docenteId, recargarYRefrescar])
+  }, [docenteId, plantelId, recargarYRefrescar])
 
   function handleNotaChange(trabajoId: string, alumnoId: string, calif: number | null) {
     if (!docenteId || !plantelId) return
 
-    let notasActualizadas: Map<string, number | null> = new Map()
-    setNotas(prev => {
-      const m = new Map(prev)
+    const trabajoObj = trabajos.find(t => t.id === trabajoId)
+    if (!trabajoObj || esRubroAsistencia(trabajoObj)) return
+
+    let notasActualizadas = new Map<string, number | null>()
+    setNotas((prev: Map<string, number | null>) => {
+      const m = new Map<string, number | null>(prev)
       m.set(`${trabajoId}:${alumnoId}`, calif)
       notasActualizadas = m
       return m
@@ -234,7 +257,7 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
 
     if (calif === null) return
 
-    const peso = trabajos.find(t => t.id === trabajoId)?.peso ?? 0
+    const peso = trabajoObj.peso ?? 0
     const califClamp = Math.max(0, Math.min(100, calif))
     const puntos = Math.round(((califClamp / 100) * peso) * 100) / 100
 
@@ -265,8 +288,8 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
 
     const textoLimpio = texto.trim()
 
-    setObservacionesAlumnos(prev => {
-      const m = new Map(prev)
+    setObservacionesAlumnos((prev: Map<string, string>) => {
+      const m = new Map<string, string>(prev)
       if (textoLimpio.length === 0) m.delete(alumnoId)
       else m.set(alumnoId, textoLimpio)
       return m
@@ -346,7 +369,12 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
     setInformeDescargado(true)
   }
 
-  const PERIODO_LABEL: Record<string, string> = { '1': '1er Parcial', '2': '2do Parcial', '3': '3er Parcial' }
+  const PERIODO_LABEL: Record<string, string> = {
+    '1': '1er Parcial',
+    '2': '2do Parcial',
+    '3': '3er Parcial',
+    'final': 'Parcial Final',
+  }
   const notasTodos = alumnos.map(al => {
     if (trabajos.length === 0) return null
     return calcNota(trabajos, al.id, notas) ?? 0
@@ -388,7 +416,7 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
           </button>
           <div style={{ flex: 1, minWidth: 0 }}>
             <h1 style={{ fontSize: '0.9rem', fontWeight: 700, color: '#1e3a5f', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ctx.asignatura_nombre}</h1>
-            <p style={{ fontSize: '0.68rem', color: '#94a3b8', margin: 0 }}>Grupo {ctx.grupo_numero} · {ctx.grupo_grado}° Sem · {PERIODO_LABEL[ctx.periodo]}</p>
+            <p style={{ fontSize: '0.68rem', color: '#94a3b8', margin: 0 }}>Grupo {ctx.grupo_numero} · {ctx.grupo_grado}° Sem · {PERIODO_LABEL[ctx.periodo] ?? ctx.periodo}</p>
           </div>
           {!loading && (
             <button
@@ -406,7 +434,6 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
 
       <div style={{ padding: '1rem 0.875rem 2rem' }}>
 
-        {/* Carga con Esqueleto Superior cuando loading es true */}
         {loading ? (
           <SkeletonCardsHeader />
         ) : (
@@ -430,10 +457,8 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
 
             {alumnos.length > 0 && trabajos.length > 0 && (
               <>
-                {/* GRID PRINCIPAL: Apilados en Móvil (1fr), 2 Columnas en Escritorio (min-width: 768px) */}
                 <div className="cal-cards-grid" style={{ marginBottom: mostrarObsAlumnos ? '0.875rem' : '1.125rem' }}>
 
-                  {/* Card Arriba (Móvil) / Izquierda (PC): Métricas y Estadística */}
                   <div style={{ background: 'white', borderRadius: 14, border: '1px solid #e8eaf0', boxShadow: '0 1px 4px rgba(0,0,0,0.04)', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', padding: '1rem 1.25rem' }}>
                     
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem' }}>
@@ -504,7 +529,6 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
 
                   </div>
 
-                  {/* Card Abajo (Móvil) / Derecha (PC): Observación del Grupo */}
                   <ObservacionesCard
                     ctx={ctx}
                     docenteId={docenteId}
@@ -514,7 +538,6 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
 
                 </div>
 
-                {/* SECCIÓN DESPLEGABLE DE OBSERVACIONES */}
                 {mostrarObsAlumnos && alumnosConObsCalculados && (
                   <div style={{ background: 'white', borderRadius: 14, border: '1px solid #e8eaf0', padding: '1rem 1.25rem', marginBottom: '1.125rem', boxShadow: '0 2px 8px rgba(0,0,0,0.04)', animation: 'fadeUp 0.2s ease-out' }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.75rem' }}>
@@ -559,7 +582,6 @@ export default function CalificacionesView({ ctx, onBack, onAbrirRubros }: {
           </>
         )}
 
-        {/* Renderizado continuo de la tabla */}
         <TablaCalificaciones
           alumnos={alumnos}
           trabajos={trabajos}

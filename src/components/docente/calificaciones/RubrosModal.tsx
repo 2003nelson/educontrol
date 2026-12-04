@@ -5,8 +5,18 @@ import { createPortal } from 'react-dom'
 import { createClient } from '@/lib/supabase/client'
 import type { Trabajo, ContextoCalificacion } from './types'
 
-// Nombre canónico del rubro fijo de asistencia — debe coincidir con lo que se guarda en BD
 const NOMBRE_ASISTENCIA = 'Asistencia'
+
+const PERIODOS_LABEL: Record<string, string> = {
+  '1': '1er Parcial',
+  '2': '2do Parcial',
+  '3': '3er Parcial',
+  'final': 'Parcial Final',
+}
+
+function getEtiquetaPeriodo(periodo: string): string {
+  return PERIODOS_LABEL[String(periodo)] ?? `Parcial ${periodo}`
+}
 
 export default function RubrosModal({ ctx, docenteId, plantelId, onClose, onGuardado }: {
   ctx: ContextoCalificacion
@@ -16,11 +26,11 @@ export default function RubrosModal({ ctx, docenteId, plantelId, onClose, onGuar
   onGuardado: () => void
 }) {
   const supabase = createClient()
-  const [trabajos, setTrabajos]         = useState<Trabajo[]>([])
-  const [loading, setLoading]          = useState(true)
-  const [guardando, setGuardando]      = useState(false)
+  const [trabajos, setTrabajos]               = useState<Trabajo[]>([])
+  const [loading, setLoading]                = useState(true)
+  const [guardando, setGuardando]            = useState(false)
   const [parcialesToCopy, setParcialesToCopy] = useState<{ periodo: string; label: string; count: number }[]>([])
-  const [copiando, setCopiando]        = useState(false)
+  const [copiando, setCopiando]              = useState(false)
   const [confirmarBorrar, setConfirmarBorrar] = useState(false)
 
   useEffect(() => {
@@ -44,13 +54,11 @@ export default function RubrosModal({ ctx, docenteId, plantelId, onClose, onGuar
     Promise.all([p1, p2]).then(([r1, r2]) => {
       const rubros = (r1.data ?? []) as Trabajo[]
 
-      // Si no existe el rubro de Asistencia, lo agregamos al frente como rubro nuevo con peso 0
       const yaExiste = rubros.some(t => t.es_asistencia || t.nombre.toLowerCase() === 'asistencia')
       const lista: Trabajo[] = yaExiste
         ? rubros
         : [{ id: `new-asistencia-${Date.now()}`, nombre: NOMBRE_ASISTENCIA, peso: 0, orden: 0, es_asistencia: true }, ...rubros]
 
-      // Aseguramos que el de asistencia siempre quede primero
       lista.sort((a, b) => (b.es_asistencia ? 1 : 0) - (a.es_asistencia ? 1 : 0) || a.orden - b.orden)
 
       setTrabajos(lista)
@@ -59,9 +67,12 @@ export default function RubrosModal({ ctx, docenteId, plantelId, onClose, onGuar
       for (const r of (r2.data ?? [])) {
         map[r.periodo] = (map[r.periodo] ?? 0) + 1
       }
-      const LABELS: Record<string, string> = { '1': '1er Parcial', '2': '2do Parcial', '3': '3er Parcial' }
       setParcialesToCopy(
-        Object.entries(map).map(([periodo, count]) => ({ periodo, label: LABELS[periodo] ?? `Parcial ${periodo}`, count }))
+        Object.entries(map).map(([periodo, count]) => ({
+          periodo,
+          label: getEtiquetaPeriodo(periodo),
+          count,
+        }))
       )
       setLoading(false)
     }).catch(console.error)
@@ -91,7 +102,7 @@ export default function RubrosModal({ ctx, docenteId, plantelId, onClose, onGuar
           .map((t, i) => ({ id: `new-${Date.now()}-${i}`, nombre: t.nombre, peso: t.peso, orden: i + 1 }))
         const pesoAsistenciaCopia = data.find(t => t.es_asistencia || t.nombre.toLowerCase() === 'asistencia')?.peso ?? asistencia?.peso ?? 0
         return [
-          ...(asistencia ? [{ ...asistencia, peso: pesoAsistenciaCopia }] : []),
+          ...(asistencia ? [{ ...asistencia, peso: pesoAsistenciaCopia, orden: 0 }] : []),
           ...copiados
         ]
       })
@@ -129,8 +140,9 @@ export default function RubrosModal({ ctx, docenteId, plantelId, onClose, onGuar
     if (!pesoValido || guardando) return
     setGuardando(true)
 
-    const existentes = trabajos.filter(t => !t.id.startsWith('new-') && t.nombre.trim())
-    const nuevos     = trabajos.filter(t => t.id.startsWith('new-') && t.nombre.trim())
+    const validos = trabajos.filter(t => t.es_asistencia || t.nombre.trim())
+    const existentes = validos.filter(t => !t.id.startsWith('new-'))
+    const nuevos     = validos.filter(t => t.id.startsWith('new-'))
     const idsActuales = existentes.map(t => t.id)
 
     const { data: rubrosOriginales } = await supabase.from('calificacion_rubros')
@@ -149,25 +161,30 @@ export default function RubrosModal({ ctx, docenteId, plantelId, onClose, onGuar
     }
 
     for (const t of existentes) {
+      const ordenReal = validos.findIndex(item => item.id === t.id)
       await supabase.from('calificacion_rubros')
-        .update({ nombre: t.nombre, peso: t.peso, orden: t.orden, updated_at: new Date().toISOString() })
+        .update({ nombre: t.nombre, peso: t.peso, orden: ordenReal, updated_at: new Date().toISOString() })
         .eq('id', t.id)
     }
 
     if (nuevos.length > 0) {
       await supabase.from('calificacion_rubros').insert(
-        nuevos.map((t, i) => ({
-          plantel_id: plantelId, docente_id: docenteId,
-          asignatura_id: ctx.asignatura_id, grupo_id: ctx.grupo_id,
-          periodo: ctx.periodo, nombre: t.nombre, peso: t.peso,
-          orden: existentes.length + i,
+        nuevos.map(t => ({
+          plantel_id: plantelId,
+          docente_id: docenteId,
+          asignatura_id: ctx.asignatura_id,
+          grupo_id: ctx.grupo_id,
+          periodo: ctx.periodo,
+          nombre: t.nombre,
+          peso: t.peso,
+          orden: validos.findIndex(item => item.id === t.id),
           es_asistencia: t.es_asistencia ?? false,
         }))
       )
     }
 
-    // Recarga inmediata del navegador directamente para congelar la pantalla y evitar destellos
-    window.location.reload()
+    onGuardado()
+    onClose()
   }
 
   if (typeof window === 'undefined') return null
@@ -202,7 +219,9 @@ export default function RubrosModal({ ctx, docenteId, plantelId, onClose, onGuar
         <div className="rubros-header" style={{ padding:'1.125rem 1.5rem 0.85rem', borderBottom:'1px solid #f1f5f9', display:'flex', alignItems:'center', justifyContent:'space-between', flexShrink:0 }}>
           <div>
             <h2 style={{ fontSize:'0.95rem', fontWeight:700, color:'#1e3a5f', margin:0 }}>Trabajos del parcial</h2>
-            <p style={{ fontSize:'0.65rem', color:'#94a3b8', margin:'2px 0 0', textTransform:'uppercase', letterSpacing:'0.04em' }}>{ctx.asignatura_nombre} · {['1er','2do','3er'][parseInt(ctx.periodo)-1]} Parcial</p>
+            <p style={{ fontSize:'0.65rem', color:'#94a3b8', margin:'2px 0 0', textTransform:'uppercase', letterSpacing:'0.04em' }}>
+              {ctx.asignatura_nombre} · {getEtiquetaPeriodo(ctx.periodo)}
+            </p>
           </div>
           {!guardando && (
             <button onClick={onClose} style={{ width:26, height:26, borderRadius:'50%', background:'#f8fafc', border:'1px solid #e2e8f0', cursor:'pointer', display:'flex', alignItems:'center', justifyContent:'center', color:'#64748b', fontWeight:600, fontSize:'0.78rem' }}>✕</button>

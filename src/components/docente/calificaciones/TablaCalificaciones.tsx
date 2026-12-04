@@ -7,9 +7,13 @@ import FilaAsistenciaDetalle from './FilaAsistenciaDetalle'
 function colorNota(v: number | null) { return v === null ? '#94a3b8' : v >= 60 ? '#16a34a' : '#dc2626' }
 function bgNota(v: number | null)    { return v === null ? '#f8fafc' : v >= 60 ? '#f0fdf4' : '#fef2f2' }
 
+function esRubroAsistenciaAuto(t: Trabajo): boolean {
+  return Boolean(t.es_asistencia) || t.nombre?.trim().toLowerCase() === 'asistencia'
+}
+
 function calcNota(trabajos: Trabajo[], alumnoId: string, notas: Map<string, number | null>): number | null {
   if (trabajos.length === 0) return null
-  
+
   const trabajosValidos = trabajos.filter(t => {
     const calif = notas.get(`${t.id}:${alumnoId}`)
     return t.peso > 0 && calif !== null && calif !== undefined
@@ -69,6 +73,7 @@ function CeldaNota({
   onNavegar,
   cellRef,
   esAsistencia = false,
+  bloqueadaPorAsistencia = false,
   onToggleAsistencia,
   estaAbiertoAsistencia = false
 }: {
@@ -78,6 +83,7 @@ function CeldaNota({
   onNavegar: (dir: 'up' | 'down' | 'left' | 'right' | 'enter') => void
   cellRef: (el: HTMLInputElement | null) => void
   esAsistencia?: boolean
+  bloqueadaPorAsistencia?: boolean
   onToggleAsistencia?: () => void
   estaAbiertoAsistencia?: boolean
 }) {
@@ -86,15 +92,17 @@ function CeldaNota({
   const inputRef = useRef<HTMLInputElement | null>(null)
 
   const esDeshabilitado = peso === 0
+  const soloLectura = esDeshabilitado || bloqueadaPorAsistencia
 
   function empezarEdicion() {
-    if (esDeshabilitado) return
+    if (soloLectura) return
     setTexto(valor === null ? '' : String(valor))
     setEditando(true)
   }
 
   function confirmar() {
     setEditando(false)
+    if (soloLectura) return
     const limpio = texto.trim()
     if (limpio === '') { onGuardar(null); return }
     let n = parseInt(limpio, 10)
@@ -140,6 +148,11 @@ function CeldaNota({
   }
 
   const aprobado = valor !== null && valor >= 60
+  const tituloCelda = esDeshabilitado
+    ? undefined
+    : bloqueadaPorAsistencia
+      ? 'Asistencia calculada automáticamente (no editable)'
+      : (valor === null ? undefined : `${valor}/100`)
 
   return (
     <div
@@ -148,19 +161,19 @@ function CeldaNota({
         position: 'relative', boxSizing: 'border-box'
       }}
     >
-      <div 
-        onClick={empezarEdicion} 
-        onDoubleClick={empezarEdicion} 
-        style={{ 
-          width: '100%', 
-          height: '100%', 
-          cursor: esDeshabilitado ? 'default' : 'pointer', 
-          display: 'flex', 
-          alignItems: 'center', 
-          justifyContent: 'center' 
+      <div
+        onClick={empezarEdicion}
+        onDoubleClick={empezarEdicion}
+        style={{
+          width: '100%',
+          height: '100%',
+          cursor: soloLectura ? 'not-allowed' : 'pointer',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center'
         }}
       >
-        {editando && !esDeshabilitado ? (
+        {editando && !soloLectura ? (
           <input
             ref={el => {
               inputRef.current = el
@@ -183,18 +196,29 @@ function CeldaNota({
         ) : (
           <div
             ref={el => cellRef(el as unknown as HTMLInputElement)}
-            tabIndex={esDeshabilitado ? -1 : 0}
+            tabIndex={soloLectura ? -1 : 0}
+            aria-disabled={bloqueadaPorAsistencia || undefined}
             onFocus={empezarEdicion}
-            title={esDeshabilitado ? undefined : (valor === null ? undefined : `${valor}/100`)}
+            title={tituloCelda}
             style={{
               width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center',
               borderRadius: 6, fontSize: '0.8rem', fontWeight: 700, lineHeight: 1.15,
-              color: esDeshabilitado || valor === null ? '#cbd5e1' : (aprobado ? '#16a34a' : '#dc2626'),
-              background: esDeshabilitado || valor === null ? 'transparent' : (aprobado ? '#f0fdf4' : '#fef2f2'),
-              border: '1.5px solid transparent', outline: 'none', boxSizing: 'border-box',
+              color: esDeshabilitado || valor === null
+                ? '#cbd5e1'
+                : bloqueadaPorAsistencia
+                  ? '#475569'
+                  : (aprobado ? '#16a34a' : '#dc2626'),
+              background: esDeshabilitado || valor === null
+                ? 'transparent'
+                : bloqueadaPorAsistencia
+                  ? '#f1f5f9'
+                  : (aprobado ? '#f0fdf4' : '#fef2f2'),
+              border: bloqueadaPorAsistencia ? '1px solid #e2e8f0' : '1.5px solid transparent',
+              outline: 'none', boxSizing: 'border-box',
+              userSelect: bloqueadaPorAsistencia ? 'none' : 'auto',
             }}
-            onMouseEnter={e => { if (!esDeshabilitado) e.currentTarget.style.borderColor = '#bfdbfe' }}
-            onMouseLeave={e => { if (!esDeshabilitado) e.currentTarget.style.borderColor = 'transparent' }}
+            onMouseEnter={e => { if (!soloLectura) e.currentTarget.style.borderColor = '#bfdbfe' }}
+            onMouseLeave={e => { if (!soloLectura) e.currentTarget.style.borderColor = bloqueadaPorAsistencia ? '#e2e8f0' : 'transparent' }}
           >
             {esDeshabilitado || valor === null ? '—' : valor}
           </div>
@@ -255,6 +279,7 @@ export default function TablaCalificaciones({
   grupoId = '',
   asignaturaId = '',
   periodo = '1',
+  asistenciaAutomatica = true,
 }: {
   alumnos: Alumno[]
   trabajos: Trabajo[]
@@ -268,6 +293,7 @@ export default function TablaCalificaciones({
   grupoId?: string
   asignaturaId?: string
   periodo?: string
+  asistenciaAutomatica?: boolean
 }) {
   const [busqueda, setBusqueda] = useState('')
   const [editandoObsId, setEditandoObsId] = useState<string | null>(null)
@@ -316,13 +342,15 @@ export default function TablaCalificaciones({
   }
 
   const trabajosOrdenados = [...trabajos].sort((a, b) => {
-    if (a.es_asistencia && !b.es_asistencia) return -1
-    if (!a.es_asistencia && b.es_asistencia) return 1
+    const aAsist = esRubroAsistenciaAuto(a)
+    const bAsist = esRubroAsistenciaAuto(b)
+    if (aAsist && !bAsist) return -1
+    if (!aAsist && bAsist) return 1
     return a.orden - b.orden
   })
 
   const scrollRef = useRef<HTMLDivElement>(null)
-  const cellRefs = useRef<Map<string, HTMLInputElement>>(new Map())
+  const cellRefs = useRef(new Map())
   const [scrollX, setScrollX] = useState(0)
   const [maxScrollX, setMaxScrollX] = useState(1)
 
@@ -546,7 +574,7 @@ export default function TablaCalificaciones({
               <th className="sticky-col-0" style={{ top: 0, zIndex: 5, background: '#f8fafc', padding: '0.7rem 0.375rem', fontSize: '0.64rem', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', textAlign: 'center', borderBottom: '1.5px solid #e2e8f0' }}>#</th>
               <th className="sticky-col-40" style={{ top: 0, zIndex: 5, background: '#f8fafc', padding: '0.7rem 0.75rem', fontSize: '0.64rem', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', textAlign: 'left', borderBottom: '1.5px solid #e2e8f0' }}>Alumno</th>
               <th className="sticky-col-mat" style={{ top: 0, zIndex: 5, background: '#f8fafc', padding: '0.7rem 0.5rem', fontSize: '0.64rem', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', textAlign: 'left', borderBottom: '1.5px solid #e2e8f0' }}>Matrícula</th>
-              
+
               <th className="sticky-col-obs" style={{ top: 0, zIndex: 5, background: '#f8fafc', padding: obsContraido ? '0.5rem 0.25rem' : '0.5rem 0.5rem', fontSize: '0.64rem', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', textAlign: 'left', borderRight: '1.5px solid #e2e8f0', borderBottom: '1.5px solid #e2e8f0', overflow: 'hidden' }}>
                 {obsContraido ? (
                   <div style={{ display: 'flex', justifyContent: 'center', width: '100%' }}>
@@ -609,7 +637,7 @@ export default function TablaCalificaciones({
                   </th>
                 ))
               )}
-              
+
               <th className="col-final-head" style={{ top: 0, zIndex: 5, background: '#f8fafc', padding: '0.7rem 0.375rem', fontSize: '0.64rem', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', textAlign: 'center', borderLeft: '1.5px solid #e2e8f0', borderBottom: '1.5px solid #e2e8f0' }}>Final</th>
             </tr>
           </thead>
@@ -632,20 +660,20 @@ export default function TablaCalificaciones({
                 const asistenciaAbierta = asistenciaAbiertaAlumnoId === al.id
                 const rowBg = par ? '#fcfdfe' : 'white'
 
-                const trabajoAsistencia = trabajosOrdenados.find(t => t.es_asistencia)
+                const trabajoAsistencia = trabajosOrdenados.find(t => esRubroAsistenciaAuto(t))
 
                 return (
                   <Fragment key={al.id}>
                     <tr style={{ background: rowBg }}
                       onMouseEnter={e => { for (const c of e.currentTarget.children) (c as HTMLElement).style.background = '#f0f7ff' }}
                       onMouseLeave={e => { for (const c of e.currentTarget.children) (c as HTMLElement).style.background = rowBg }}>
-                      
+
                       <td className="sticky-col-0" style={{ background: rowBg, padding: '0.5rem 0.375rem', fontSize: '0.72rem', fontWeight: 700, color: '#94a3b8', textAlign: 'center', borderBottom: '1px solid #eef1f6' }}>{ai + 1}</td>
-                      
+
                       <td className="sticky-col-40" style={{ background: rowBg, padding: '0.5rem 0.75rem', fontSize: '0.78rem', fontWeight: 600, color: '#1e3a5f', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', borderBottom: '1px solid #eef1f6', width: 240, maxWidth: 240 }} title={al.nombre_completo}>
                         {al.nombre_completo}
                       </td>
-                      
+
                       <td className="sticky-col-mat" style={{ background: rowBg, padding: '0.5rem 0.5rem', fontSize: '0.7rem', color: '#94a3b8', fontWeight: 500, borderBottom: '1px solid #eef1f6' }}>{al.matricula}</td>
 
                       {/* CELDA OBSERVACIONES */}
@@ -782,18 +810,25 @@ export default function TablaCalificaciones({
                       {/* Celdas de Notas o Asistencia */}
                       {trabajosOrdenados.map((t, ti) => {
                         const val = notas.get(`${t.id}:${al.id}`) ?? null
+                        const esAsist = esRubroAsistenciaAuto(t)
+                        const bloqueadaPorAsist = esAsist && asistenciaAutomatica
+
                         return (
                           <td key={t.id} style={{ padding: '0.35rem 0.375rem', textAlign: 'center', borderLeft: '1px solid #eef1f6', borderBottom: '1px solid #eef1f6', background: rowBg }}>
                             <CeldaNota
                               valor={val}
                               peso={t.peso}
-                              onGuardar={pts => onNotaChange(t.id, al.id, pts)}
+                              onGuardar={pts => {
+                                if (bloqueadaPorAsist) return
+                                onNotaChange(t.id, al.id, pts)
+                              }}
                               onNavegar={dir => handleNavegar(ai, ti, dir)}
                               cellRef={el => {
                                 if (el) cellRefs.current.set(key(ai, ti), el)
                                 else cellRefs.current.delete(key(ai, ti))
                               }}
-                              esAsistencia={t.es_asistencia}
+                              esAsistencia={esAsist}
+                              bloqueadaPorAsistencia={bloqueadaPorAsist}
                               onToggleAsistencia={() => {
                                 setAsistenciaAbiertaAlumnoId(prev => prev === al.id ? null : al.id)
                               }}
