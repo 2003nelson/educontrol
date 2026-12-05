@@ -1,406 +1,992 @@
 'use client'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { AlumnoDetalle, Calificacion } from './useAlumnoSearch'
 
 type Props = {
   alumno: AlumnoDetalle
   onCerrar: () => void
+  onDescargarBoleta?: (alumno: AlumnoDetalle, periodo: ParcialKey) => void
 }
 
-type ParcialKey = 'p1' | 'p2' | 'p3' | 'final' | 'general'
+type ParcialKey = 'parcial_1' | 'parcial_2' | 'parcial_3' | 'final'
+type VistaKey = 'general' | ParcialKey
 
-const TABS: { key: ParcialKey; label: string }[] = [
-  { key: 'general', label: 'General'   },
-  { key: 'p1',      label: '1er Parc.' },
-  { key: 'p2',      label: '2do Parc.' },
-  { key: 'p3',      label: '3er Parc.' },
-  { key: 'final',   label: 'Final'     },
+const TABS: { key: VistaKey; label: string }[] = [
+  { key: 'general',   label: 'General'            },
+  { key: 'parcial_1', label: 'Parcial 1'          },
+  { key: 'parcial_2', label: 'Parcial 2'          },
+  { key: 'parcial_3', label: 'Parcial 3'          },
+  { key: 'final',     label: 'Calificación Final' },
 ]
 
-function getVal(cal: Calificacion, tab: ParcialKey): number | null {
-  if (tab === 'p1')      return cal.parcial_1
-  if (tab === 'p2')      return cal.parcial_2
-  if (tab === 'p3')      return cal.parcial_3
-  if (tab === 'final')   return cal.final
-  if (tab === 'general') return cal.promedio_asignatura
-  return null
+const PARCIALES_LISTA: { key: ParcialKey; nombre: string }[] = [
+  { key: 'parcial_1', nombre: 'Parcial 1'          },
+  { key: 'parcial_2', nombre: 'Parcial 2'          },
+  { key: 'parcial_3', nombre: 'Parcial 3'          },
+  { key: 'final',     nombre: 'Calificación Final' },
+]
+
+function getValorCalificacion(cal: Calificacion, vista: VistaKey): number | null {
+  if (vista === 'general') return cal.promedio_asignatura
+  return cal[vista]
 }
 
 function colorNota(v: number | null) {
-  if (v === null) return '#94a3b8'
-  return v >= 70 ? '#16a34a' : '#dc2626'
+  if (v === null) return '#64748b'
+  return v >= 70 ? '#15803d' : '#b91c1c'
 }
+
 function bgNota(v: number | null) {
   if (v === null) return '#f8fafc'
   return v >= 70 ? '#f0fdf4' : '#fef2f2'
 }
-function borderNota(v: number | null) {
-  if (v === null) return '#e2e8f0'
-  return v >= 70 ? '#bbf7d0' : '#fecaca'
-}
-function etiqueta(v: number | null) {
-  if (v === null) return 'Sin datos'
-  if (v >= 90) return 'Excelente'
-  if (v >= 70) return 'Aprobado'
-  return 'Reprobado'
+
+function colorAsistencia(pct: number | null) {
+  if (pct === null) return '#64748b'
+  if (pct >= 80) return '#15803d'
+  if (pct >= 65) return '#b45309'
+  return '#b91c1c'
 }
 
-// Calcula promedio de una tab sobre todas las asignaturas
-function promedioTab(cals: Calificacion[], tab: ParcialKey): number | null {
-  const vals = cals.map(c => getVal(c, tab)).filter((v): v is number => v !== null)
-  if (vals.length === 0) return null
-  return Math.round((vals.reduce((s, v) => s + v, 0) / vals.length) * 10) / 10
+function formatearFechaCorta(iso: string): string {
+  if (!iso) return 'Sin fecha'
+  const partes = iso.slice(0, 10).split('-')
+  if (partes.length !== 3) return iso
+  const [y, m, d] = partes
+  const dt = new Date(Number(y), Number(m) - 1, Number(d))
+  if (Number.isNaN(dt.getTime())) return iso
+  return dt.toLocaleDateString('es-MX', {
+    weekday: 'short',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  })
 }
 
-export default function AlumnoCard({ alumno, onCerrar }: Props) {
-  const [tabActiva, setTabActiva]         = useState<ParcialKey>('general')
-  const [asigFiltro, setAsigFiltro]       = useState<string | null>(null) // null = todas
-  const [tabIdx, setTabIdx]               = useState(0)
-  const [animDir, setAnimDir]             = useState<'der' | 'izq'>('der')
-  const [visible, setVisible]             = useState(true)
+function estiloEstadoAsistencia(estado: string): {
+  texto: string
+  color: string
+  bg: string
+  border: string
+} {
+  const e = estado.trim().toLowerCase()
+
+  if (e === 'p' || e === 'presente') {
+    return {
+      texto: 'Presente',
+      color: '#15803d',
+      bg: '#f0fdf4',
+      border: '#bbf7d0',
+    }
+  }
+
+  if (e === 'a' || e === 'ausente' || e === 'falta') {
+    return {
+      texto: 'Ausente',
+      color: '#b91c1c',
+      bg: '#fef2f2',
+      border: '#fecaca',
+    }
+  }
+
+  if (e === 'j' || e === 'justificada') {
+    return {
+      texto: 'Justificada',
+      color: '#b45309',
+      bg: '#fffbeb',
+      border: '#fde68a',
+    }
+  }
+
+  if (e === 'r' || e === 'retardo') {
+    return {
+      texto: 'Retardo',
+      color: '#6d28d9',
+      bg: '#f5f3ff',
+      border: '#ddd6fe',
+    }
+  }
+
+  return {
+    texto: estado || 'Asistencia',
+    color: '#334155',
+    bg: '#f1f5f9',
+    border: '#cbd5e1',
+  }
+}
+
+// ─── Generador de PDF tipo boleta sin dependencias externas ──────────────────
+function limpiarTextoPdf(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\\/g, '\\\\')
+    .replace(/\(/g, '\\(')
+    .replace(/\)/g, '\\)')
+}
+
+function envolverLineasPdf(texto: string, maxChars: number): string[] {
+  const limpio = limpiarTextoPdf(texto).trim()
+  if (!limpio) return ['']
+  const palabras = limpio.split(/\s+/)
+  const lineas: string[] = []
+  let actual = ''
+
+  for (const palabra of palabras) {
+    if (palabra.length > maxChars) {
+      if (actual) {
+        lineas.push(actual)
+        actual = ''
+      }
+      for (let i = 0; i < palabra.length; i += maxChars) {
+        lineas.push(palabra.slice(i, i + maxChars))
+      }
+      continue
+    }
+
+    const candidata = actual ? `${actual} ${palabra}` : palabra
+    if (candidata.length <= maxChars) {
+      actual = candidata
+    } else {
+      lineas.push(actual)
+      actual = palabra
+    }
+  }
+
+  if (actual) lineas.push(actual)
+  return lineas
+}
+
+function construirPdfBoletaBlob(alumno: AlumnoDetalle, periodo: ParcialKey): Blob {
+  const periodoObj = PARCIALES_LISTA.find(p => p.key === periodo)
+  const tituloPeriodo = periodoObj?.nombre ?? 'Calificación'
+
+  const ops: string[] = []
+
+  // Encabezado superior azul tipo boleta escolar
+  ops.push('0.114 0.306 0.847 rg')
+  ops.push('40 715 532 45 re f')
+
+  ops.push('1 1 1 rg')
+  ops.push('BT /F2 15 Tf 54 738 Td (BOLETA DE CALIFICACIONES) Tj ET')
+  ops.push('BT /F1 9.5 Tf 54 723 Td (' + limpiarTextoPdf(tituloPeriodo.toUpperCase()) + ') Tj ET')
+
+  // Caja de datos del alumno
+  ops.push('0.973 0.980 0.988 rg')
+  ops.push('40 652 532 54 re f')
+  ops.push('0.800 0.835 0.878 RG 0.8 w')
+  ops.push('40 652 532 54 re S')
+
+  ops.push('0.059 0.090 0.165 rg')
+  ops.push('BT /F2 10 Tf 52 688 Td (Alumno: ' + limpiarTextoPdf(alumno.nombre_completo) + ') Tj ET')
+  ops.push('BT /F1 9.5 Tf 52 672 Td (Grupo: ' + limpiarTextoPdf(alumno.grupo_label) + ') Tj ET')
+  ops.push('BT /F1 9.5 Tf 310 672 Td (Matricula: ' + limpiarTextoPdf(alumno.matricula) + ') Tj ET')
+
+  // Encabezado de tabla: Asignatura (izquierda) | Calificacion (derecha)
+  const tableLeft = 40
+  const tableWidth = 532
+  const calColWidth = 130
+  const subjColWidth = tableWidth - calColWidth
+  let y = 612
+
+  ops.push('0.945 0.961 0.976 rg')
+  ops.push(`${tableLeft} ${y} ${tableWidth} 24 re f`)
+  ops.push('0.800 0.835 0.878 RG 0.8 w')
+  ops.push(`${tableLeft} ${y} ${tableWidth} 24 re S`)
+  ops.push(`${tableLeft + subjColWidth} ${y} m ${tableLeft + subjColWidth} ${y + 24} l S`)
+
+  ops.push('0.200 0.255 0.333 rg')
+  ops.push(`BT /F2 9.5 Tf ${tableLeft + 10} ${y + 8} Td (ASIGNATURA) Tj ET`)
+  ops.push(`BT /F2 9.5 Tf ${tableLeft + subjColWidth + 12} ${y + 8} Td (CALIFICACION) Tj ET`)
+
+  const filas = alumno.calificaciones.length > 0
+    ? alumno.calificaciones
+    : [{
+        asignatura_id: 'sin-datos',
+        asignatura_nombre: 'Sin asignaturas registradas',
+        parcial_1: null,
+        parcial_2: null,
+        parcial_3: null,
+        final: null,
+        promedio_asignatura: null,
+      }]
+
+  for (const fila of filas) {
+    const lineasSubj = envolverLineasPdf(fila.asignatura_nombre, 52)
+    const rowHeight = Math.max(26, lineasSubj.length * 13 + 10)
+
+    if (y - rowHeight < 65) {
+      break
+    }
+
+    y -= rowHeight
+
+    ops.push('1 1 1 rg')
+    ops.push(`${tableLeft} ${y} ${tableWidth} ${rowHeight} re f`)
+    ops.push('0.886 0.910 0.941 RG 0.7 w')
+    ops.push(`${tableLeft} ${y} ${tableWidth} ${rowHeight} re S`)
+    ops.push(`${tableLeft + subjColWidth} ${y} m ${tableLeft + subjColWidth} ${y + rowHeight} l S`)
+
+    ops.push('0.059 0.090 0.165 rg')
+    lineasSubj.forEach((linea, idx) => {
+      const lineY = y + rowHeight - 14 - idx * 13
+      ops.push(`BT /F1 9.5 Tf ${tableLeft + 10} ${lineY} Td (${linea}) Tj ET`)
+    })
+
+    const nota = fila[periodo]
+    const textoNota = nota !== null && nota !== undefined ? String(nota) : 'Sin registro'
+    const esAprobatoria = typeof nota === 'number' && nota >= 70
+    const esReprobatoria = typeof nota === 'number' && nota < 70
+
+    if (esAprobatoria) {
+      ops.push('0.082 0.502 0.239 rg')
+    } else if (esReprobatoria) {
+      ops.push('0.725 0.110 0.110 rg')
+    } else {
+      ops.push('0.392 0.455 0.545 rg')
+    }
+
+    const midY = y + rowHeight / 2 - 3.5
+    ops.push(`BT /F2 9.5 Tf ${tableLeft + subjColWidth + 12} ${midY} Td (${limpiarTextoPdf(textoNota)}) Tj ET`)
+  }
+
+  const streamContent = ops.join('\n')
+
+  const objects: string[] = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>\nendobj',
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj',
+    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj',
+    `6 0 obj\n<< /Length ${streamContent.length} >>\nstream\n${streamContent}\nendstream\nendobj`,
+  ]
+
+  let pdf = '%PDF-1.4\n'
+  const offsets: number[] = [0]
+
+  for (const obj of objects) {
+    offsets.push(pdf.length)
+    pdf += obj + '\n'
+  }
+
+  const xrefStart = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n`
+  pdf += '0000000000 65535 f \n'
+  for (let i = 1; i < offsets.length; i++) {
+    pdf += String(offsets[i]).padStart(10, '0') + ' 00000 n \n'
+  }
+
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`
+
+  return new Blob([pdf], { type: 'application/pdf' })
+}
+
+function descargarPdfBoleta(alumno: AlumnoDetalle, periodo: ParcialKey) {
+  const blob = construirPdfBoletaBlob(alumno, periodo)
+  const url = URL.createObjectURL(blob)
+  const matriculaLimpia = alumno.matricula.replace(/[^A-Za-z0-9_-]/g, '_') || 'alumno'
+  const nombreArchivo = `boleta_${matriculaLimpia}_${periodo}.pdf`
+
+  const link = document.createElement('a')
+  link.href = url
+  link.download = nombreArchivo
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export default function AlumnoCard({ alumno, onCerrar, onDescargarBoleta }: Props) {
+  const [vistaActiva, setVistaActiva] = useState<VistaKey>('general')
+  const [asigFiltro, setAsigFiltro]   = useState<string>('TODAS')
+  const [modalBoletaAbierto, setModalBoletaAbierto] = useState(false)
+
+  const disponibilidadParciales = useMemo<Record<ParcialKey, boolean>>(() => {
+    const check = (key: ParcialKey) =>
+      alumno.calificaciones.some(c => c[key] !== null && c[key] !== undefined)
+
+    return {
+      parcial_1: check('parcial_1'),
+      parcial_2: check('parcial_2'),
+      parcial_3: check('parcial_3'),
+      final:     check('final'),
+    }
+  }, [alumno.calificaciones])
+
+  const primerDisponible = useMemo<ParcialKey | null>(() => {
+    for (const p of PARCIALES_LISTA) {
+      if (disponibilidadParciales[p.key]) return p.key
+    }
+    return null
+  }, [disponibilidadParciales])
+
+  const [parcialBoletaSel, setParcialBoletaSel] = useState<ParcialKey | null>(null)
 
   if (typeof window === 'undefined') return null
 
   const cals = alumno.calificaciones
+  const calsFiltradas = asigFiltro === 'TODAS'
+    ? cals
+    : cals.filter(c => c.asignatura_id === asigFiltro)
 
-  // Asignatura seleccionada o todas
-  const calsFiltradas = asigFiltro
-    ? cals.filter(c => c.asignatura_id === asigFiltro)
-    : cals
+  const esVistaParcial123 =
+    vistaActiva === 'parcial_1' ||
+    vistaActiva === 'parcial_2' ||
+    vistaActiva === 'parcial_3'
 
-  const promTab = promedioTab(calsFiltradas, tabActiva)
+  const columnasVisibles = vistaActiva === 'general'
+    ? PARCIALES_LISTA
+    : PARCIALES_LISTA.filter(p => p.key === vistaActiva)
 
-  function cambiarTab(key: ParcialKey) {
-    if (key === tabActiva) return
-    const newIdx = TABS.findIndex(t => t.key === key)
-    setAnimDir(newIdx > tabIdx ? 'der' : 'izq')
-    setVisible(false)
-    setTimeout(() => {
-      setTabActiva(key)
-      setTabIdx(newIdx)
-      setVisible(true)
-    }, 160)
+  const asistenciaVista: number | null = esVistaParcial123
+    ? (alumno.asistenciaPorParcial?.[vistaActiva] ?? null)
+    : null
+
+  const vistaActualObj = TABS.find(t => t.key === vistaActiva)
+  const asisColor = colorAsistencia(asistenciaVista)
+
+  const diasAsistidosParcial = esVistaParcial123
+    ? (alumno.diasAsistenciaPorParcial?.[vistaActiva] ?? []).filter(d =>
+        asigFiltro === 'TODAS' ? true : d.asignatura_id === asigFiltro
+      )
+    : []
+
+  function abrirSelectorBoleta() {
+    const inicial: ParcialKey | null =
+      vistaActiva !== 'general' && disponibilidadParciales[vistaActiva]
+        ? vistaActiva
+        : primerDisponible
+    setParcialBoletaSel(inicial)
+    setModalBoletaAbierto(true)
   }
 
-  // Color de asistencia
-  const asiColor = alumno.asistenciaPct === null
-    ? '#94a3b8'
-    : alumno.asistenciaPct >= 80 ? '#16a34a'
-    : alumno.asistenciaPct >= 65 ? '#d97706'
-    : '#dc2626'
+  function confirmarDescargaBoleta() {
+    if (!parcialBoletaSel || !disponibilidadParciales[parcialBoletaSel]) return
+    descargarPdfBoleta(alumno, parcialBoletaSel)
+    if (onDescargarBoleta) {
+      onDescargarBoleta(alumno, parcialBoletaSel)
+    }
+    setModalBoletaAbierto(false)
+  }
 
   return createPortal(
-    <div style={{
-      position: 'fixed', inset: 0, zIndex: 9999,
-      display: 'flex', alignItems: 'center', justifyContent: 'center',
-      background: 'rgba(0,0,0,0.45)',
-      backdropFilter: 'blur(6px)',
-      WebkitBackdropFilter: 'blur(6px)',
-      animation: 'backdropIn 0.22s ease',
-    }}>
+    <div
+      onClick={onCerrar}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 9999,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        background: 'rgba(15, 23, 42, 0.45)',
+        backdropFilter: 'blur(6px)',
+        WebkitBackdropFilter: 'blur(6px)',
+        padding: '0.85rem',
+      }}
+    >
       <style>{`
-        @keyframes backdropIn { from{opacity:0} to{opacity:1} }
-        @keyframes cardIn { from{opacity:0;transform:scale(0.94) translateY(14px)} to{opacity:1;transform:scale(1) translateY(0)} }
-        @keyframes spin { to{transform:rotate(360deg)} }
+        @keyframes modalIn {
+          from { opacity: 0; transform: translateY(10px) scale(0.98); }
+          to { opacity: 1; transform: translateY(0) scale(1); }
+        }
       `}</style>
 
       <div
         onClick={e => e.stopPropagation()}
         style={{
-          background: 'white',
-          borderRadius: '1.5rem',
-          boxShadow: '0 32px 80px rgba(0,0,0,0.18)',
-          width: 480,
-          maxWidth: '95vw',
+          width: 'min(96vw, 840px)',
           maxHeight: '90vh',
+          background: '#ffffff',
+          borderRadius: '1.25rem',
+          boxShadow: '0 24px 64px rgba(15, 23, 42, 0.18)',
+          border: '1px solid #e2e8f0',
           display: 'flex',
           flexDirection: 'column',
           overflow: 'hidden',
-          animation: 'cardIn 0.38s cubic-bezier(0.34,1.4,0.64,1)',
+          animation: 'modalIn 0.22s ease',
           fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif',
         }}
       >
-        {/* ── Encabezado ── */}
-        <div style={{
-          background: 'linear-gradient(135deg, #1e40af 0%, #1e6fcc 60%, #2563eb 100%)',
-          padding: '1.5rem 1.5rem 1.25rem',
-          position: 'relative',
-          flexShrink: 0,
-        }}>
-          <button onClick={onCerrar} style={{
-            position: 'absolute', top: '1rem', right: '1rem',
-            background: 'rgba(255,255,255,0.18)', border: 'none', cursor: 'pointer',
-            width: 28, height: 28, borderRadius: '50%',
-            color: 'white', fontSize: '0.9rem', fontWeight: 700,
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-            transition: 'background 0.15s',
+        {/* Encabezado limpio */}
+        <div
+          style={{
+            background: 'linear-gradient(135deg, #1d4ed8 0%, #2563eb 100%)',
+            padding: '1.15rem 1.35rem',
+            color: '#ffffff',
+            flexShrink: 0,
           }}
-            onMouseEnter={(e: React.MouseEvent<HTMLButtonElement>) => (e.currentTarget.style.background = 'rgba(255,255,255,0.3)')}
-            onMouseLeave={(e: React.MouseEvent<HTMLButtonElement>) => (e.currentTarget.style.background = 'rgba(255,255,255,0.18)')}
-          >✕</button>
-
-          {/* Avatar + datos */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '1.125rem' }}>
-            <div style={{
-              width: 48, height: 48, borderRadius: '0.875rem',
-              background: '#dde3ea',
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              fontSize: '1.25rem', fontWeight: 800, color: '#6b7897', flexShrink: 0,
-            }}>
-              {alumno.nombre_completo.charAt(0)}
-            </div>
-            <div>
-              <p style={{ fontSize: '0.9375rem', fontWeight: 700, color: 'white', margin: '0 0 0.3rem' }}>
-                {alumno.nombre_completo}
-              </p>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
-                <span style={{ fontSize: '0.68rem', background: 'rgba(255,255,255,0.18)', color: 'rgba(255,255,255,0.92)', padding: '0.15rem 0.55rem', borderRadius: 9999, fontWeight: 600 }}>
-                  {alumno.grupo_label}
-                </span>
-                <span style={{ fontSize: '0.68rem', background: 'rgba(255,255,255,0.18)', color: 'rgba(255,255,255,0.92)', padding: '0.15rem 0.55rem', borderRadius: 9999, fontWeight: 600 }}>
-                  Mat. {alumno.matricula}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          {/* Stats rápidos */}
-          <div style={{ display: 'flex', gap: '0.75rem' }}>
-            {/* Promedio general */}
-            <div style={{
-              flex: 1, background: 'rgba(255,255,255,0.13)', borderRadius: '0.875rem',
-              padding: '0.625rem 0.875rem', border: '1px solid rgba(255,255,255,0.2)',
-            }}>
-              <p style={{ fontSize: '0.6rem', fontWeight: 700, color: 'rgba(255,255,255,0.7)', textTransform: 'uppercase', letterSpacing: '0.08em', margin: '0 0 0.25rem' }}>Promedio Gral.</p>
-              <p style={{ fontSize: '1.5rem', fontWeight: 800, color: 'white', margin: 0, lineHeight: 1 }}>
-                {alumno.promedioGeneral ?? '—'}
-              </p>
-            </div>
-            {/* Asistencia */}
-            <div style={{
-              flex: 1, background: 'rgba(255,255,255,0.13)', borderRadius: '0.875rem',
-              padding: '0.625rem 0.875rem', border: '1px solid rgba(255,255,255,0.2)',
-            }}>
-              <p style={{ fontSize: '0.6rem', fontWeight: 700, color: 'rgba(255,255,255,0.7)', textTransform: 'uppercase', letterSpacing: '0.08em', margin: '0 0 0.25rem' }}>Asistencia</p>
-              <p style={{ fontSize: '1.5rem', fontWeight: 800, color: 'white', margin: 0, lineHeight: 1 }}>
-                {alumno.asistenciaPct !== null ? `${alumno.asistenciaPct}%` : '—'}
-              </p>
-            </div>
-            {/* Asignaturas */}
-            <div style={{
-              flex: 1, background: 'rgba(255,255,255,0.13)', borderRadius: '0.875rem',
-              padding: '0.625rem 0.875rem', border: '1px solid rgba(255,255,255,0.2)',
-            }}>
-              <p style={{ fontSize: '0.6rem', fontWeight: 700, color: 'rgba(255,255,255,0.7)', textTransform: 'uppercase', letterSpacing: '0.08em', margin: '0 0 0.25rem' }}>Asignaturas</p>
-              <p style={{ fontSize: '1.5rem', fontWeight: 800, color: 'white', margin: 0, lineHeight: 1 }}>
-                {cals.length}
-              </p>
-            </div>
-          </div>
-        </div>
-
-        {/* ── Filtro de asignatura ── */}
-        <div style={{
-          padding: '0.875rem 1.25rem 0',
-          borderBottom: '1px solid #f1f5f9',
-          flexShrink: 0,
-        }}>
-          <div style={{ display: 'flex', gap: '0.4rem', overflowX: 'auto', paddingBottom: '0.875rem', scrollbarWidth: 'none' }}>
-            <button
-              onClick={() => setAsigFiltro(null)}
-              style={{
-                flexShrink: 0,
-                padding: '0.35rem 0.875rem',
-                borderRadius: 9999,
-                fontSize: '0.72rem', fontWeight: 600,
-                border: '1.5px solid',
-                cursor: 'pointer', transition: 'all 0.15s',
-                background: asigFiltro === null ? '#1e40af' : 'white',
-                color:      asigFiltro === null ? 'white'   : '#64748b',
-                borderColor: asigFiltro === null ? '#1e40af' : '#e2e8f0',
-              }}
-            >
-              Todas
-            </button>
-            {cals.map(c => (
-              <button
-                key={c.asignatura_id}
-                onClick={() => setAsigFiltro(asigFiltro === c.asignatura_id ? null : c.asignatura_id)}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', minWidth: 0 }}>
+              <div
                 style={{
+                  width: 44,
+                  height: 44,
+                  borderRadius: '0.75rem',
+                  background: '#e2e8f0',
+                  border: '1px solid #cbd5e1',
+                  color: '#334155',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontSize: '1.1rem',
+                  fontWeight: 800,
                   flexShrink: 0,
-                  padding: '0.35rem 0.875rem',
-                  borderRadius: 9999,
-                  fontSize: '0.72rem', fontWeight: 600,
-                  border: '1.5px solid',
-                  cursor: 'pointer', transition: 'all 0.15s',
-                  background: asigFiltro === c.asignatura_id ? '#1e40af' : 'white',
-                  color:      asigFiltro === c.asignatura_id ? 'white'   : '#64748b',
-                  borderColor: asigFiltro === c.asignatura_id ? '#1e40af' : '#e2e8f0',
-                  whiteSpace: 'nowrap',
                 }}
               >
-                {c.asignatura_nombre}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* ── Tabs de parciales ── */}
-        <div style={{ padding: '0.875rem 1.25rem 0', flexShrink: 0 }}>
-          <div style={{ position: 'relative', display: 'flex', background: '#f8fafc', borderRadius: '0.875rem', padding: '3px' }}>
-            <div style={{
-              position: 'absolute', top: 3, bottom: 3,
-              width: `calc(${100 / TABS.length}% - 2px)`,
-              left: `calc(${tabIdx * (100 / TABS.length)}% + 3px)`,
-              background: 'white', borderRadius: '0.625rem',
-              boxShadow: '0 1px 4px rgba(0,0,0,0.08)',
-              transition: 'left 0.28s cubic-bezier(0.4,0,0.2,1)',
-              pointerEvents: 'none',
-            }} />
-            {TABS.map((t) => (
-              <button key={t.key} onClick={() => cambiarTab(t.key)} style={{
-                position: 'relative', zIndex: 1, flex: 1,
-                padding: '0.4rem 0',
-                fontSize: '0.68rem',
-                fontWeight: tabActiva === t.key ? 700 : 500,
-                color: tabActiva === t.key ? '#1e40af' : '#94a3b8',
-                background: 'transparent', border: 'none', cursor: 'pointer',
-                transition: 'color 0.2s', textAlign: 'center', whiteSpace: 'nowrap',
-              }}>
-                {t.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* ── Contenido: lista de asignaturas con nota ── */}
-        <div style={{ flex: 1, overflowY: 'auto', padding: '1rem 1.25rem 1.5rem' }}>
-
-          {/* Promedio de la tab actual */}
-          <div style={{
-            background: bgNota(promTab),
-            border: `1px solid ${borderNota(promTab)}`,
-            borderRadius: '1rem',
-            padding: '1rem 1.25rem',
-            display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-            marginBottom: '1rem',
-            opacity: visible ? 1 : 0,
-            transform: visible
-              ? 'translateX(0) scale(1)'
-              : `translateX(${animDir === 'der' ? '10px' : '-10px'}) scale(0.97)`,
-            transition: visible
-              ? 'opacity 0.24s ease, transform 0.24s ease'
-              : 'opacity 0.12s ease, transform 0.12s ease',
-          }}>
-            <div>
-              <p style={{ fontSize: '0.65rem', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.09em', margin: '0 0 0.2rem' }}>
-                {TABS.find(t => t.key === tabActiva)?.label} · {asigFiltro ? calsFiltradas[0]?.asignatura_nombre : 'Todas las asignaturas'}
-              </p>
-              <p style={{ fontSize: '0.8rem', fontWeight: 600, color: colorNota(promTab), margin: 0 }}>
-                {etiqueta(promTab)}
-              </p>
-            </div>
-            <p style={{ fontSize: '3rem', fontWeight: 800, color: colorNota(promTab), margin: 0, lineHeight: 1 }}>
-              {promTab ?? '—'}
-            </p>
-          </div>
-
-          {/* Lista por asignatura */}
-          {calsFiltradas.length === 0 ? (
-            <div style={{ textAlign: 'center', padding: '2rem 0' }}>
-              <p style={{ fontSize: '0.8rem', color: '#94a3b8' }}>Sin calificaciones registradas</p>
-            </div>
-          ) : (
-            <div style={{
-              display: 'flex', flexDirection: 'column', gap: '0.5rem',
-              opacity: visible ? 1 : 0,
-              transform: visible
-                ? 'translateX(0)'
-                : `translateX(${animDir === 'der' ? '8px' : '-8px'})`,
-              transition: visible
-                ? 'opacity 0.24s ease 0.05s, transform 0.24s ease 0.05s'
-                : 'opacity 0.1s ease, transform 0.1s ease',
-            }}>
-              {calsFiltradas.map(cal => {
-                const val = getVal(cal, tabActiva)
-                return (
-                  <div key={cal.asignatura_id} style={{
-                    display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-                    padding: '0.75rem 1rem',
-                    background: '#f8fafc',
-                    borderRadius: '0.875rem',
-                    border: '1px solid #f1f5f9',
-                    transition: 'background 0.12s',
+                {alumno.nombre_completo.charAt(0)}
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <h2
+                  style={{
+                    margin: 0,
+                    fontSize: '0.98rem',
+                    fontWeight: 700,
+                    lineHeight: 1.25,
+                    overflowWrap: 'anywhere',
                   }}
-                    onMouseEnter={(e: React.MouseEvent<HTMLDivElement>) => (e.currentTarget.style.background = '#f1f5f9')}
-                    onMouseLeave={(e: React.MouseEvent<HTMLDivElement>) => (e.currentTarget.style.background = '#f8fafc')}
-                  >
-                    {/* Nombre asignatura */}
-                    <div style={{ minWidth: 0 }}>
-                      <p style={{ fontSize: '0.8rem', fontWeight: 600, color: '#1a1a2e', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 240 }}>
-                        {cal.asignatura_nombre}
-                      </p>
-                      {/* Mini-pills de todos los parciales */}
-                      <div style={{ display: 'flex', gap: '0.3rem', marginTop: '0.3rem', flexWrap: 'wrap' }}>
-                        {([['P1', cal.parcial_1], ['P2', cal.parcial_2], ['P3', cal.parcial_3], ['F', cal.final]] as [string, number | null][]).map(([lbl, v]) => (
-                          <span key={lbl} style={{
-                            fontSize: '0.6rem', fontWeight: 700,
-                            padding: '0.1rem 0.4rem', borderRadius: 9999,
-                            background: v !== null ? bgNota(v) : '#f1f5f9',
-                            color: v !== null ? colorNota(v) : '#c0c0d0',
-                            border: `1px solid ${v !== null ? borderNota(v) : '#e2e8f0'}`,
-                          }}>
-                            {lbl} {v ?? '—'}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
+                >
+                  {alumno.nombre_completo}
+                </h2>
+                <p style={{ margin: '0.25rem 0 0', fontSize: '0.74rem', color: 'rgba(255, 255, 255, 0.9)' }}>
+                  {alumno.grupo_label} · Matrícula {alumno.matricula}
+                </p>
+              </div>
+            </div>
 
-                    {/* Nota destacada de la tab activa */}
-                    <div style={{
-                      minWidth: 52, height: 44,
-                      background: bgNota(val),
-                      border: `1px solid ${borderNota(val)}`,
-                      borderRadius: '0.75rem',
-                      display: 'flex', alignItems: 'center', justifyContent: 'center',
-                      marginLeft: '0.75rem', flexShrink: 0,
-                    }}>
-                      <span style={{ fontSize: '1.125rem', fontWeight: 800, color: colorNota(val) }}>
-                        {val ?? '—'}
-                      </span>
-                    </div>
+            <button
+              type="button"
+              onClick={onCerrar}
+              aria-label="Cerrar"
+              style={{
+                width: 30,
+                height: 30,
+                borderRadius: '50%',
+                border: 'none',
+                background: 'rgba(255, 255, 255, 0.16)',
+                color: '#ffffff',
+                fontSize: '0.88rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+
+        {/* Barra de controles: menú desplegable alineado con las pills */}
+        <div
+          style={{
+            padding: '0.85rem 1.25rem',
+            borderBottom: '1px solid #e2e8f0',
+            background: '#f8fafc',
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'flex-end',
+            justifyContent: 'space-between',
+            gap: '0.75rem',
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', flex: '1 1 250px', minWidth: 220 }}>
+            <label
+              htmlFor="select-asignatura-alumno"
+              style={{ fontSize: '0.66rem', fontWeight: 700, textTransform: 'uppercase', color: '#475569', letterSpacing: '0.05em' }}
+            >
+              Asignatura
+            </label>
+            <select
+              id="select-asignatura-alumno"
+              value={asigFiltro}
+              onChange={e => setAsigFiltro(e.target.value)}
+              style={{
+                width: '100%',
+                height: 36,
+                padding: '0 0.7rem',
+                borderRadius: '0.65rem',
+                border: '1px solid #cbd5e1',
+                background: '#ffffff',
+                color: '#0f172a',
+                fontSize: '0.76rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                outline: 'none',
+              }}
+            >
+              <option value="TODAS">Todas las asignaturas ({cals.length})</option>
+              {cals.map(c => (
+                <option key={c.asignatura_id} value={c.asignatura_id}>
+                  {c.asignatura_nombre}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '0.35rem',
+              alignItems: 'center',
+              height: 36,
+            }}
+          >
+            {TABS.map(tab => {
+              const activa = vistaActiva === tab.key
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setVistaActiva(tab.key)}
+                  style={{
+                    height: 36,
+                    padding: '0 0.75rem',
+                    borderRadius: '0.65rem',
+                    fontSize: '0.72rem',
+                    fontWeight: activa ? 700 : 500,
+                    cursor: 'pointer',
+                    border: activa ? '1px solid #93c5fd' : '1px solid #e2e8f0',
+                    background: activa ? '#eff6ff' : '#ffffff',
+                    color: activa ? '#1d4ed8' : '#475569',
+                    whiteSpace: 'nowrap',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  {tab.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        {/* Cuerpo principal */}
+        <div style={{ flex: 1, overflowY: 'auto', padding: '1rem 1.25rem' }}>
+          {/* Tabla grande y responsiva */}
+          <div
+            style={{
+              width: '100%',
+              overflowX: 'auto',
+              border: '1px solid #e2e8f0',
+              borderRadius: '0.9rem',
+              background: '#ffffff',
+              marginBottom: esVistaParcial123 ? '1rem' : 0,
+            }}
+          >
+            {calsFiltradas.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '2rem 1rem' }}>
+                <p style={{ margin: 0, fontSize: '0.82rem', color: '#64748b' }}>Sin registro</p>
+              </div>
+            ) : (
+              <table
+                style={{
+                  width: '100%',
+                  minWidth: vistaActiva === 'general' ? 640 : 420,
+                  borderCollapse: 'collapse',
+                  textAlign: 'left',
+                }}
+              >
+                <thead>
+                  <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>
+                    <th style={{ padding: '0.7rem 0.9rem', fontSize: '0.7rem', fontWeight: 700, color: '#334155', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                      Asignatura
+                    </th>
+                    {columnasVisibles.map(col => (
+                      <th
+                        key={col.key}
+                        style={{
+                          padding: '0.7rem 0.85rem',
+                          fontSize: '0.7rem',
+                          fontWeight: 700,
+                          color: vistaActiva === col.key ? '#1d4ed8' : '#334155',
+                          textTransform: 'uppercase',
+                          letterSpacing: '0.04em',
+                          width: col.key === 'final' ? 145 : 120,
+                        }}
+                      >
+                        {col.nombre}
+                      </th>
+                    ))}
+                    {vistaActiva === 'general' && (
+                      <th style={{ padding: '0.7rem 0.85rem', fontSize: '0.7rem', fontWeight: 700, color: '#1d4ed8', textTransform: 'uppercase', letterSpacing: '0.04em', width: 110 }}>
+                        Promedio
+                      </th>
+                    )}
+                  </tr>
+                </thead>
+                <tbody>
+                  {calsFiltradas.map((cal, idx) => {
+                    const promedioGeneralAsig = getValorCalificacion(cal, 'general')
+                    return (
+                      <tr
+                        key={cal.asignatura_id}
+                        style={{
+                          borderBottom: idx < calsFiltradas.length - 1 ? '1px solid #f1f5f9' : 'none',
+                        }}
+                      >
+                        <td
+                          style={{
+                            padding: '0.8rem 0.9rem',
+                            fontSize: '0.8rem',
+                            fontWeight: 700,
+                            color: '#0f172a',
+                            lineHeight: 1.35,
+                            overflowWrap: 'anywhere',
+                            wordBreak: 'break-word',
+                          }}
+                        >
+                          {cal.asignatura_nombre}
+                        </td>
+
+                        {columnasVisibles.map(col => {
+                          const v = cal[col.key]
+                          const resaltado = vistaActiva === col.key
+                          return (
+                            <td
+                              key={col.key}
+                              style={{
+                                padding: '0.7rem 0.85rem',
+                                fontSize: v !== null ? '0.84rem' : '0.72rem',
+                                fontWeight: resaltado ? 800 : 700,
+                                color: colorNota(v),
+                                background: resaltado ? bgNota(v) : 'transparent',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {v !== null ? v : 'Sin registro'}
+                            </td>
+                          )
+                        })}
+
+                        {vistaActiva === 'general' && (
+                          <td
+                            style={{
+                              padding: '0.7rem 0.85rem',
+                              fontSize: promedioGeneralAsig !== null ? '0.86rem' : '0.72rem',
+                              fontWeight: 800,
+                              color: colorNota(promedioGeneralAsig),
+                              background: bgNota(promedioGeneralAsig),
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {promedioGeneralAsig !== null ? promedioGeneralAsig : 'Sin registro'}
+                          </td>
+                        )}
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          {/* Bloque de asistencia: solo visible en Parcial 1, Parcial 2 y Parcial 3 */}
+          {esVistaParcial123 && (
+            <div
+              style={{
+                border: '1px solid #e2e8f0',
+                borderRadius: '0.9rem',
+                padding: '0.85rem 0.95rem',
+                background: '#f8fafc',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.45rem' }}>
+                <span style={{ fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', color: '#475569', letterSpacing: '0.05em' }}>
+                  Asistencia · {vistaActualObj?.label}
+                </span>
+                <span style={{ fontSize: '0.82rem', fontWeight: 800, color: asisColor }}>
+                  {asistenciaVista !== null ? `${asistenciaVista}%` : 'Sin registro'}
+                </span>
+              </div>
+
+              <div style={{ height: 6, background: '#e2e8f0', borderRadius: 9999, overflow: 'hidden', marginBottom: '0.75rem' }}>
+                <div
+                  style={{
+                    height: '100%',
+                    width: `${asistenciaVista ?? 0}%`,
+                    background: asisColor,
+                    borderRadius: 9999,
+                    transition: 'width 0.3s ease',
+                  }}
+                />
+              </div>
+
+              <div
+                style={{
+                  border: '1px solid #e2e8f0',
+                  borderRadius: '0.75rem',
+                  background: '#ffffff',
+                  padding: '0.7rem 0.8rem',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
+                  <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#334155', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                    Días que asistió · {vistaActualObj?.label}
+                  </span>
+                  <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#1d4ed8' }}>
+                    {diasAsistidosParcial.length} {diasAsistidosParcial.length === 1 ? 'día' : 'días'}
+                  </span>
+                </div>
+
+                {diasAsistidosParcial.length === 0 ? (
+                  <p style={{ margin: 0, fontSize: '0.74rem', color: '#64748b' }}>Sin registro</p>
+                ) : (
+                  <div
+                    style={{
+                      maxHeight: 190,
+                      overflowY: 'auto',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.35rem',
+                    }}
+                  >
+                    {diasAsistidosParcial.map(dia => {
+                      const pill = estiloEstadoAsistencia(dia.estado)
+                      return (
+                        <div
+                          key={dia.id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '0.65rem',
+                            padding: '0.45rem 0.65rem',
+                            borderRadius: '0.55rem',
+                            background: '#f8fafc',
+                            border: '1px solid #f1f5f9',
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <p style={{ margin: 0, fontSize: '0.75rem', fontWeight: 700, color: '#0f172a', textTransform: 'capitalize' }}>
+                              {formatearFechaCorta(dia.fecha)}
+                            </p>
+                            <p style={{ margin: '0.1rem 0 0', fontSize: '0.68rem', color: '#64748b', overflowWrap: 'anywhere' }}>
+                              {dia.asignatura_nombre}
+                            </p>
+                          </div>
+                          <span
+                            style={{
+                              fontSize: '0.68rem',
+                              fontWeight: 700,
+                              color: pill.color,
+                              background: pill.bg,
+                              border: `1px solid ${pill.border}`,
+                              borderRadius: 9999,
+                              padding: '0.15rem 0.55rem',
+                              whiteSpace: 'nowrap',
+                              flexShrink: 0,
+                            }}
+                          >
+                            {pill.texto}
+                          </span>
+                        </div>
+                      )
+                    })}
                   </div>
-                )
-              })}
+                )}
+              </div>
             </div>
           )}
         </div>
 
-        {/* ── Pie ── */}
-        <div style={{ padding: '0.875rem 1.25rem', borderTop: '1px solid #f1f5f9', flexShrink: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            {/* Barra de asistencia */}
-            <div style={{ flex: 1 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.25rem' }}>
-                <span style={{ fontSize: '0.65rem', fontWeight: 600, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.07em' }}>Asistencia</span>
-                <span style={{ fontSize: '0.7rem', fontWeight: 700, color: asiColor }}>
-                  {alumno.asistenciaPct !== null ? `${alumno.asistenciaPct}%` : '—'}
-                </span>
-              </div>
-              <div style={{ height: 6, background: '#f1f5f9', borderRadius: 9999, overflow: 'hidden' }}>
-                <div style={{
-                  height: '100%',
-                  width: `${alumno.asistenciaPct ?? 0}%`,
-                  background: asiColor,
-                  borderRadius: 9999,
-                  transition: 'width 0.6s cubic-bezier(0.4,0,0.2,1)',
-                }} />
-              </div>
+        {/* Pie con botones Regresar (azul) y Descargar boleta (rojo) */}
+        <div
+          style={{
+            padding: '0.8rem 1.25rem',
+            borderTop: '1px solid #e2e8f0',
+            background: '#ffffff',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '0.6rem',
+            flexShrink: 0,
+          }}
+        >
+          <button
+            type="button"
+            onClick={onCerrar}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.4rem',
+              padding: '0.55rem 0.95rem',
+              borderRadius: '0.7rem',
+              border: '1px solid #1d4ed8',
+              background: '#2563eb',
+              color: '#ffffff',
+              fontSize: '0.76rem',
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            <svg width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M19 12H5" />
+              <polyline points="12 19 5 12 12 5" />
+            </svg>
+            Regresar
+          </button>
+
+          <button
+            type="button"
+            onClick={abrirSelectorBoleta}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.45rem',
+              padding: '0.55rem 0.95rem',
+              borderRadius: '0.7rem',
+              border: '1px solid #b91c1c',
+              background: '#dc2626',
+              color: '#ffffff',
+              fontSize: '0.76rem',
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            <svg width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            Descargar boleta
+          </button>
+        </div>
+      </div>
+
+      {/* Selector previo de parcial o calificación final para descargar boleta en PDF */}
+      {modalBoletaAbierto && (
+        <div
+          onClick={e => {
+            e.stopPropagation()
+            setModalBoletaAbierto(false)
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 10000,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            background: 'rgba(15, 23, 42, 0.55)',
+            backdropFilter: 'blur(4px)',
+            padding: '1rem',
+          }}
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            style={{
+              width: 'min(94vw, 420px)',
+              background: '#ffffff',
+              borderRadius: '1.1rem',
+              border: '1px solid #e2e8f0',
+              boxShadow: '0 20px 50px rgba(15, 23, 42, 0.25)',
+              padding: '1.15rem 1.25rem',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.9rem',
+            }}
+          >
+            <div>
+              <h3 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 700, color: '#0f172a' }}>
+                Seleccionar boleta a descargar
+              </h3>
+              <p style={{ margin: '0.25rem 0 0', fontSize: '0.74rem', color: '#64748b' }}>
+                Elige el periodo disponible con registros para {alumno.nombre_completo}.
+              </p>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+              {PARCIALES_LISTA.map(p => {
+                const disponible = disponibilidadParciales[p.key]
+                const seleccionada = parcialBoletaSel === p.key && disponible
+                return (
+                  <button
+                    key={p.key}
+                    type="button"
+                    disabled={!disponible}
+                    onClick={() => setParcialBoletaSel(p.key)}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '0.6rem 0.8rem',
+                      borderRadius: '0.7rem',
+                      border: seleccionada
+                        ? '1.5px solid #1d4ed8'
+                        : '1px solid #e2e8f0',
+                      background: !disponible
+                        ? '#f8fafc'
+                        : seleccionada
+                        ? '#eff6ff'
+                        : '#ffffff',
+                      color: !disponible
+                        ? '#94a3b8'
+                        : seleccionada
+                        ? '#1d4ed8'
+                        : '#0f172a',
+                      fontSize: '0.78rem',
+                      fontWeight: seleccionada ? 700 : 600,
+                      cursor: disponible ? 'pointer' : 'not-allowed',
+                      opacity: disponible ? 1 : 0.7,
+                    }}
+                  >
+                    <span>{p.nombre}</span>
+                    <span style={{ fontSize: '0.68rem', fontWeight: 700 }}>
+                      {disponible ? 'Disponible' : 'Sin registro'}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.25rem' }}>
+              <button
+                type="button"
+                onClick={() => setModalBoletaAbierto(false)}
+                style={{
+                  padding: '0.5rem 0.85rem',
+                  borderRadius: '0.65rem',
+                  border: '1px solid #cbd5e1',
+                  background: '#ffffff',
+                  color: '#334155',
+                  fontSize: '0.75rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                Cancelar
+              </button>
+
+              <button
+                type="button"
+                disabled={!parcialBoletaSel || !disponibilidadParciales[parcialBoletaSel]}
+                onClick={confirmarDescargaBoleta}
+                style={{
+                  padding: '0.5rem 0.9rem',
+                  borderRadius: '0.65rem',
+                  border: '1px solid #b91c1c',
+                  background: parcialBoletaSel && disponibilidadParciales[parcialBoletaSel] ? '#dc2626' : '#fca5a5',
+                  color: '#ffffff',
+                  fontSize: '0.75rem',
+                  fontWeight: 700,
+                  cursor: parcialBoletaSel && disponibilidadParciales[parcialBoletaSel] ? 'pointer' : 'not-allowed',
+                }}
+              >
+                Descargar PDF
+              </button>
             </div>
           </div>
         </div>
-      </div>
+      )}
     </div>,
     document.body
   )
