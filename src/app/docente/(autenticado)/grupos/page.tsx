@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { useDocente } from '@/contexts/DocenteContext'
-import ConfirmarFechaView from '@/components/docente/grupos/ConfirmarFechaView'
+import ConfirmarFechaView, { type ParcialKey } from '@/components/docente/grupos/ConfirmarFechaView'
 import AsistenciaView from '@/components/docente/grupos/AsistenciaView'
 import type { AsignaturaItem, GrupoAgrupado } from '@/components/docente/grupos/types'
 
@@ -324,9 +324,9 @@ function AsignaturasView({ grupo, onSelect, onBack }: { grupo: GrupoAgrupado; on
 type Vista =
   | { tipo: 'grupos' }
   | { tipo: 'asignaturas'; grupo: GrupoAgrupado }
-  | { tipo: 'confirmar'; grupo: GrupoAgrupado; asignatura: AsignaturaItem; ts?: number; fechaEditadaExito?: string }
-  | { tipo: 'asistencia'; grupo: GrupoAgrupado; asignatura: AsignaturaItem }
-  | { tipo: 'editar-asistencia'; grupo: GrupoAgrupado; asignatura: AsignaturaItem; fecha: string }
+  | { tipo: 'confirmar'; grupo: GrupoAgrupado; asignatura: AsignaturaItem; ts?: number; fechaEditadaExito?: string; parcial?: ParcialKey }
+  | { tipo: 'asistencia'; grupo: GrupoAgrupado; asignatura: AsignaturaItem; parcial?: ParcialKey }
+  | { tipo: 'editar-asistencia'; grupo: GrupoAgrupado; asignatura: AsignaturaItem; fecha: string; parcial?: ParcialKey }
 
 // ── Página principal ──────────────────────────────────────────────────────────
 export default function GruposPage() {
@@ -470,10 +470,11 @@ export default function GruposPage() {
         asignatura={vista.asignatura}
         grupoId={vista.grupo.id}
         fechaEditar={vista.fecha}
-        onBack={() => setVistaConHistorial({ tipo: 'confirmar', grupo: vista.grupo, asignatura: vista.asignatura, ts: Date.now() })}
+        parcial={vista.parcial ?? 'parcial_1'}
+        onBack={() => setVistaConHistorial({ tipo: 'confirmar', grupo: vista.grupo, asignatura: vista.asignatura, ts: Date.now(), parcial: vista.parcial })}
         onGuardado={(fechaGuardada) => {
           cargarCompletadas()
-          setVistaConHistorial({ tipo: 'confirmar', grupo: vista.grupo, asignatura: vista.asignatura, ts: Date.now(), fechaEditadaExito: fechaGuardada })
+          setVistaConHistorial({ tipo: 'confirmar', grupo: vista.grupo, asignatura: vista.asignatura, ts: Date.now(), fechaEditadaExito: fechaGuardada, parcial: vista.parcial })
         }}
       />
     </div>
@@ -484,10 +485,11 @@ export default function GruposPage() {
       <AsistenciaView
         asignatura={vista.asignatura}
         grupoId={vista.grupo.id}
-        onBack={() => setVistaConHistorial({ tipo: 'confirmar', grupo: vista.grupo, asignatura: vista.asignatura, ts: Date.now() })}
+        parcial={vista.parcial ?? 'parcial_1'}
+        onBack={() => setVistaConHistorial({ tipo: 'confirmar', grupo: vista.grupo, asignatura: vista.asignatura, ts: Date.now(), parcial: vista.parcial })}
         onGuardado={(fechaGuardada) => {
           cargarCompletadas()
-          setVistaConHistorial({ tipo: 'confirmar', grupo: vista.grupo, asignatura: vista.asignatura, ts: Date.now(), fechaEditadaExito: fechaGuardada })
+          setVistaConHistorial({ tipo: 'confirmar', grupo: vista.grupo, asignatura: vista.asignatura, ts: Date.now(), fechaEditadaExito: fechaGuardada, parcial: vista.parcial })
         }}
       />
     </div>
@@ -499,11 +501,12 @@ export default function GruposPage() {
         key={`${vista.grupo.id}-${vista.asignatura.id}-${vista.ts ?? 0}`}
         asignatura={vista.asignatura}
         grupo={vista.grupo}
-        onConfirmar={() => setVistaConHistorial({ tipo: 'asistencia', grupo: vista.grupo, asignatura: vista.asignatura })}
+        parcialInicial={vista.parcial ?? null}
+        onConfirmar={(parcialSelec) => setVistaConHistorial({ tipo: 'asistencia', grupo: vista.grupo, asignatura: vista.asignatura, parcial: parcialSelec })}
         onBack={() => setVistaConHistorial({ tipo: 'asignaturas', grupo: vista.grupo })}
         onEstadoHoy={marcarCompletada}
         fechaEditadaExito={vista.fechaEditadaExito ?? null}
-        onEditarFecha={(fecha) => setVistaConHistorial({ tipo: 'editar-asistencia', grupo: vista.grupo, asignatura: vista.asignatura, fecha })}
+        onEditarFecha={(fecha, parcialEdit) => setVistaConHistorial({ tipo: 'editar-asistencia', grupo: vista.grupo, asignatura: vista.asignatura, fecha, parcial: parcialEdit })}
       />
     </div>
   )

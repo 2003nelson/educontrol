@@ -21,6 +21,14 @@ export const OPCIONES_PARCIAL: OpcionParcial[] = [
   { key: 'final',     titulo: 'Parcial Final', badge: 'PF' },
 ]
 
+function normalizarParcial(valor: unknown): ParcialKey {
+  const norm = String(valor ?? '').trim().toLowerCase()
+  if (norm === '2' || norm === 'parcial_2' || norm === '2do' || norm === 'p2') return 'parcial_2'
+  if (norm === '3' || norm === 'parcial_3' || norm === '3er' || norm === 'p3') return 'parcial_3'
+  if (norm === 'final' || norm === '4' || norm === 'parcial_final' || norm === 'pf') return 'final'
+  return 'parcial_1'
+}
+
 function formatearConteoSesiones(cantidad: number): string {
   return `${cantidad} ${cantidad === 1 ? 'sesión' : 'sesiones'}`
 }
@@ -190,7 +198,7 @@ export default function ConfirmarFechaView({
       const mapaSesiones: Record<string, { fecha: string; updated_at: string | null; parcial: ParcialKey }> = {}
       todas.forEach(r => {
         const f = String(r.fecha ?? '').slice(0, 10)
-        const p = ((r.parcial as ParcialKey) || 'parcial_1')
+        const p = normalizarParcial(r.parcial)
         const u = (r.updated_at as string | null) ?? null
         const clave = `${p}::${f}`
         if (!(clave in mapaSesiones)) {
@@ -226,11 +234,11 @@ export default function ConfirmarFechaView({
   const totalPaginas = Math.ceil(total / POR_PAGINA)
   const registros = sesionesDelParcial.slice((pagina - 1) * POR_PAGINA, pagina * POR_PAGINA)
 
-  const hayHoyEnParcial = parcialSelec
-    ? sesionesDelParcial.some(r => r.fecha === hoy)
-    : false
-  const hayHoyGeneral = todasFilas.some(r => r.fecha === hoy)
-  const yaRegistradoHoy = hayHoyEnParcial || hayHoyGeneral
+  // Si ya se registró asistencia hoy en CUALQUIER parcial de esta asignatura/grupo,
+  // se bloquea tomar una nueva asistencia hoy en otro parcial.
+  const registroHoy = todasFilas.find(r => r.fecha === hoy) ?? null
+  const yaRegistradoHoy = Boolean(registroHoy)
+  const parcialParaVer = registroHoy?.parcial ?? parcialSelec
 
   function manejarSeleccionParcial(key: ParcialKey) {
     setParcialSelec(key)
@@ -340,26 +348,29 @@ export default function ConfirmarFechaView({
                   <svg width="15" height="15" fill="none" stroke="#16a34a" strokeWidth="2.5" viewBox="0 0 24 24">
                     <path d="M20 6L9 17l-5-5" strokeLinecap="round" strokeLinejoin="round"/>
                   </svg>
-                  <span style={{ fontSize:'0.8rem', color:'#16a34a', fontWeight:600 }}>Ya has registrado este día</span>
+                  <span style={{ fontSize:'0.8rem', color:'#16a34a', fontWeight:600 }}>
+                    Ya has registrado este día
+                    {registroHoy && parcialSelec && registroHoy.parcial !== parcialSelec
+                      ? ` (${OPCIONES_PARCIAL.find(p => p.key === registroHoy.parcial)?.titulo ?? ''})`
+                      : ''}
+                  </span>
                 </div>
                 <button
                   type="button"
-                  disabled={parcialBloqueado}
+                  disabled={!parcialParaVer}
                   onClick={() => {
-                    if (parcialBloqueado) return
-                    const parcialDelRegistroHoy = todasFilas.find(r => r.fecha === hoy)?.parcial ?? parcialSelec!
-                    if (onEditarFecha) onEditarFecha(hoy, parcialDelRegistroHoy)
-                    else onConfirmar(parcialDelRegistroHoy)
+                    if (!parcialParaVer) return
+                    if (onEditarFecha) onEditarFecha(hoy, parcialParaVer)
+                    else onConfirmar(parcialParaVer)
                   }}
-                  title={parcialBloqueado ? 'Selecciona un parcial primero' : 'Ver asistencia de hoy'}
+                  title="Ver asistencia de hoy"
                   style={{
                     padding:'0.75rem 1.25rem',
-                    background: parcialBloqueado ? '#f1f5f9' : '#eff6ff',
-                    color: parcialBloqueado ? '#94a3b8' : '#2563eb',
-                    border: parcialBloqueado ? '1.5px solid #e2e8f0' : '1.5px solid #bfdbfe',
+                    background: '#eff6ff',
+                    color: '#2563eb',
+                    border: '1.5px solid #bfdbfe',
                     borderRadius:'0.875rem',
-                    cursor: parcialBloqueado ? 'not-allowed' : 'pointer',
-                    opacity: parcialBloqueado ? 0.65 : 1,
+                    cursor: 'pointer',
                     fontWeight:600,
                     fontSize:'0.85rem',
                     display:'inline-flex',
